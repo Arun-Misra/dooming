@@ -41,6 +41,41 @@ def default_stage_gates() -> tuple[StageGate, ...]:
     )
 
 
+def scaled_stage_gates(total_steps: int) -> tuple[StageGate, ...]:
+    """Scale forced-promotion caps to the run budget.
+
+    The caps are a safety valve, not a schedule: a stage that meets its exit-rate
+    gate promotes earlier. Scaling stops progression (keys/locks) from being
+    squeezed into a fixed 240k steps on every run; for a 3M-step run the caps
+    are 60k / 90k / 150k / 600k, so progression gets 20% of the budget.
+    """
+    total = max(1, int(total_steps))
+    fractions = {
+        "warmup": 0.02,
+        "combat": 0.03,
+        "exploration": 0.05,
+        "progression": 0.20,
+    }
+    floors = {
+        "warmup": 20_000,
+        "combat": 30_000,
+        "exploration": 50_000,
+        "progression": 150_000,
+    }
+    gates: list[StageGate] = []
+    for gate in default_stage_gates():
+        if gate.stage in fractions:
+            gate = StageGate(
+                stage=gate.stage,
+                min_steps=gate.min_steps,
+                max_steps=max(floors[gate.stage], int(total * fractions[gate.stage])),
+                target_exit_rate=gate.target_exit_rate,
+                target_mean_return=gate.target_mean_return,
+            )
+        gates.append(gate)
+    return tuple(gates)
+
+
 @dataclass(slots=True)
 class CurriculumConfig:
     """Settings for the staged curriculum ladder and replay mixing."""

@@ -7,6 +7,7 @@ and step info dicts. Never imported by ``submission/``.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,21 +23,19 @@ _KEY_SLICE = slice(8, 14)
 class RewardConfig:
     """Weights and parameters for dense Phase 1-3 reward shaping."""
 
-    exit_reward: float = 10.0
+    exit_reward: float = 20.0
     exit_health_bonus: float = 2.0
-    exit_time_bonus: float = 2.0
-    death_penalty: float = -5.0
+    exit_time_bonus: float = 4.0
+    death_penalty: float = -6.0
     key_reward: float = 3.0
-    door_reward: float = 0.75
-    locked_door_reward: float = 2.0
+    door_reward: float = 0.5
+    locked_door_reward: float = 3.0
     kill_reward: float = 1.5
-    damage_dealt_scale: float = 0.01
     damage_taken_scale: float = -0.02
-    exploration_reward: float = 0.15
-    exploration_cell_size: float = 64.0
-    step_penalty: float = -0.005
+    exploration_reward: float = 0.04
+    exploration_cell_size: float = 96.0
+    step_penalty: float = -0.003
     door_ceiling_delta: float = 16.0
-    clip_step_reward: float | None = None
 
 
 def _extract_xy(priv_state: dict[str, Any] | None) -> tuple[float, float] | None:
@@ -44,9 +43,6 @@ def _extract_xy(priv_state: dict[str, Any] | None) -> tuple[float, float] | None
         return None
     if "x" in priv_state and "y" in priv_state:
         return float(priv_state["x"]), float(priv_state["y"])
-    pos = priv_state.get("position")
-    if pos is not None and len(pos) >= 2:
-        return float(pos[0]), float(pos[1])
     return None
 
 
@@ -79,37 +75,47 @@ class RewardShaper:
 
         self._step_count = 0
         self._death_penalized = False
+        self._exit_awarded = False
         self._visited_cells: set[tuple[int, int]] = set()
         self._prev_keys = np.zeros(6, dtype=bool)
         self._prev_health = 100.0
         self._prev_kills = 0.0
-        self._prev_damage_dealt = 0.0
         self._prev_damage_taken = 0.0
-        self._prev_doors_opened = 0.0
-        self._prev_locked_doors_opened = 0.0
+        self._prev_xy: tuple[float, float] | None = None
+        self._last_moved = True
         self._init_sector_ceiling: np.ndarray | None = None
         self._opened_ceiling_sectors: set[int] = set()
+        self._door_lock_warned = False
 
-    def reset(self, obs: dict[str, Any], priv_state: dict[str, Any] | None = None) -> None:
-        """Reset per-episode trackers from the initial observation and privileged state."""
+    def reset(
+        self,
+        obs: dict[str, Any],
+        priv_state: dict[str, Any] | None = None,
+        *,
+        keep_exploration: bool = False,
+    ) -> None:
+        """Reset per-episode trackers from the initial observation and privileged state.
+
+        ``keep_exploration`` keeps the unique-cell set across episodes on the same
+        WAD, so standing on the same map for several episodes does not pay the same
+        exploration bonus again.
+        """
         self._step_count = 0
         self._death_penalized = False
-        self._visited_cells.clear()
+        self._exit_awarded = False
+        if not keep_exploration:
+            self._visited_cells.clear()
         self._opened_ceiling_sectors.clear()
+        self._last_moved = True
 
-        xy = _extract_xy(priv_state)
-        if xy is not None:
-            self._visited_cells.add(self._to_cell(xy))
+        self._prev_xy = _extract_xy(priv_state)
+        if self._prev_xy is not None:
+            self._visited_cells.add(self._to_cell(self._prev_xy))
 
         self._prev_keys = _extract_keys(obs)
         self._prev_health = _extract_health(obs, priv_state)
-        self._prev_kills = _first_present(priv_state, ("kills", "kill_count")) or 0.0
-        self._prev_damage_dealt = _first_present(priv_state, ("damage_dealt", "damagecount")) or 0.0
+        self._prev_kills = _first_present(priv_state, ("kills",)) or 0.0
         self._prev_damage_taken = _first_present(priv_state, ("damage_taken",)) or 0.0
-        self._prev_doors_opened = _first_present(priv_state, ("doors_opened", "open_doors")) or 0.0
-        self._prev_locked_doors_opened = (
-            _first_present(priv_state, ("locked_doors_opened", "unlocked_doors")) or 0.0
-        )
 
         ceilings = priv_state.get("sector_ceiling") if priv_state else None
         self._init_sector_ceiling = (
@@ -134,24 +140,8 @@ class RewardShaper:
         return max(0.0, curr - prev)
 
     def _door_reward(self, priv_state: dict[str, Any] | None) -> float:
-        locked_delta = self._delta_counter(
-            priv_state,
-            ("locked_doors_opened", "unlocked_doors"),
-            "_prev_locked_doors_opened",
-        )
-        door_delta = self._delta_counter(
-            priv_state,
-            ("doors_opened", "open_doors"),
-            "_prev_doors_opened",
-        )
-        if locked_delta > 0.0 or door_delta > 0.0:
-            return (
-                locked_delta * self.config.locked_door_reward
-                + door_delta * self.config.door_reward
-            )
-
-        # Fallback when explicit door counters are unavailable: track sectors whose
-        # ceiling rose above their initial height (vanilla Doom door opening).
+        # The real env exposes no door counters; use sectors whose ceiling rose
+        # above its initial height (vanilla Doom door opening).
         if priv_state is None or self._init_sector_ceiling is None:
             return 0.0
         ceilings = priv_state.get("sector_ceiling")
@@ -166,13 +156,31 @@ class RewardShaper:
             return 0.0
         self._opened_ceiling_sectors.update(newly_opened)
 
-        # DoomEnv exposes `door_lock` per sector (>0 = needs a key); pay the locked
-        # reward for those instead of the generic door reward.
         locks = priv_state.get("door_lock")
+        arr = None if locks is None else np.asarray(locks)
+        # If the wrapper could not map sector ids (every entry -1), we cannot tell
+        # a door from another ceiling-raising special. Generated maps only raise
+        # ceilings for doors, so pay the generic reward and warn once.
+        lock_known = arr is not None and arr.size > 0 and bool(np.any(arr >= 0))
+        if not lock_known and not self._door_lock_warned:
+            self._door_lock_warned = True
+            warnings.warn(
+                "door_lock unavailable; paying generic door reward",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
         reward = 0.0
         for idx in newly_opened:
-            is_locked = locks is not None and idx < len(locks) and int(locks[idx]) > 0
-            reward += self.config.locked_door_reward if is_locked else self.config.door_reward
+            if not lock_known:
+                reward += self.config.door_reward
+                continue
+            if arr is None or idx >= arr.size:
+                continue
+            lock = int(arr[idx])
+            if lock < 0:
+                continue  # non-door ceiling raise (lift/remote special): pay nothing
+            reward += self.config.locked_door_reward if lock > 0 else self.config.door_reward
         return reward
 
     def step(
@@ -201,31 +209,26 @@ class RewardShaper:
         self._prev_keys = curr_keys
         r_key = new_keys * cfg.key_reward
 
-        # 2. Doors (explicit counters or sector ceiling rise)
+        # 2. Doors (sector ceiling rise, classified by door_lock)
         r_door = self._door_reward(priv_state)
 
-        # 3. Exploration (unique world grid cells visited; spinning yields 0)
+        # 3. Exploration (unique map cells; spinning yields 0)
         r_explore = 0.0
+        moved = True
         xy = _extract_xy(priv_state)
         if xy is not None:
+            if self._prev_xy is not None:
+                moved = (abs(xy[0] - self._prev_xy[0]) + abs(xy[1] - self._prev_xy[1])) > 1.0
+            self._prev_xy = xy
             cell = self._to_cell(xy)
             if cell not in self._visited_cells:
                 self._visited_cells.add(cell)
                 r_explore = cfg.exploration_reward
+        self._last_moved = moved
 
         # 4. Combat & survival
-        kill_delta = self._delta_counter(priv_state, ("kills", "kill_count"), "_prev_kills")
+        kill_delta = self._delta_counter(priv_state, ("kills",), "_prev_kills")
         r_kill = kill_delta * cfg.kill_reward
-
-        if priv_state and ("damage_dealt" in priv_state or "damagecount" in priv_state):
-            dealt_delta = self._delta_counter(
-                priv_state, ("damage_dealt", "damagecount"), "_prev_damage_dealt"
-            )
-            r_dmg_dealt = dealt_delta * cfg.damage_dealt_scale
-        else:
-            # The real DoomEnv exposes only damage_taken; SyntheticDoomEnv has the
-            # counters above. Do not read a key that never exists in training.
-            r_dmg_dealt = 0.0
 
         if priv_state and "damage_taken" in priv_state:
             taken_delta = self._delta_counter(priv_state, ("damage_taken",), "_prev_damage_taken")
@@ -234,13 +237,14 @@ class RewardShaper:
         self._prev_health = health
         r_dmg_taken = taken_delta * cfg.damage_taken_scale
 
-        # 5. Terminal outcomes (exit & death)
+        # 5. Terminal outcomes (exit & death), each paid at most once.
         r_exit = 0.0
         exit_reached = bool(info.get("exit_reached", False)) or (
             terminated and not dead and env_reward >= 1.0
         )
-        if exit_reached:
-            health_frac = max(0.0, min(2.0, health / 100.0))
+        if exit_reached and not self._exit_awarded:
+            self._exit_awarded = True
+            health_frac = max(0.0, min(1.0, health / 100.0))
             time_frac = (
                 max(0.0, 1.0 - (self._step_count / self.max_steps))
                 if self.max_steps and self.max_steps > 0
@@ -260,10 +264,7 @@ class RewardShaper:
         # 6. Step/time penalty
         r_time = cfg.step_penalty
 
-        total = r_exit + r_death + r_key + r_door + r_explore + r_kill + r_dmg_dealt + r_dmg_taken + r_time
-        if cfg.clip_step_reward is not None:
-            limit = abs(cfg.clip_step_reward)
-            total = max(-limit, min(limit, total))
+        total = r_exit + r_death + r_key + r_door + r_explore + r_kill + r_dmg_taken + r_time
 
         breakdown = {
             "exit": float(r_exit),
@@ -272,9 +273,9 @@ class RewardShaper:
             "door": float(r_door),
             "explore": float(r_explore),
             "kill": float(r_kill),
-            "damage_dealt": float(r_dmg_dealt),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
+            "moved": 1.0 if moved else 0.0,
             "total": float(total),
         }
         return float(total), breakdown
@@ -298,10 +299,15 @@ class ShapedDoomEnv:
     def privileged_state(self) -> dict[str, Any]:
         return self._env.privileged_state()
 
-    def reset(self, seed: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    def reset(
+        self,
+        seed: int | None = None,
+        *,
+        keep_exploration: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         obs, info = self._env.reset(seed=seed) if seed is not None else self._env.reset()
         priv = self._safe_priv_state()
-        self.shaper.reset(obs, priv)
+        self.shaper.reset(obs, priv, keep_exploration=keep_exploration)
         return obs, dict(info) if info is not None else {}
 
     def step(self, action: Any) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
@@ -318,6 +324,7 @@ class ShapedDoomEnv:
         )
         info["raw_reward"] = float(raw_reward)
         info["reward_breakdown"] = breakdown
+        info["moved"] = bool(breakdown.get("moved", 1.0) > 0.5)
         return obs, shaped, bool(terminated), bool(truncated), info
 
     def _safe_priv_state(self) -> dict[str, Any] | None:
@@ -598,7 +605,9 @@ class MultiMapDoomEnv:
             chosen = self._current_wad
             self._episodes_on_map += 1
         assert self._inner is not None
-        obs, info = self._inner.reset(seed=seed)
+        # Same WAD for several episodes: keep the visited-cell set so the
+        # exploration bonus is paid per map, not per episode.
+        obs, info = self._inner.reset(seed=seed, keep_exploration=not must_switch)
         info["wad_path"] = chosen
         return obs, info
 

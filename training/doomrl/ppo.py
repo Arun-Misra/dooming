@@ -39,8 +39,8 @@ class PPOConfig:
     num_minibatches: int = 4
     chunk_len: int = 32
     update_epochs: int = 4
-    gamma: float = 0.99
-    gae_lambda: float = 0.95
+    gamma: float = 0.995
+    gae_lambda: float = 0.98
     clip_coef: float = 0.2
     clip_vloss: bool = True
     vf_coef: float = 0.5
@@ -377,8 +377,13 @@ class RecurrentPPO:
 
         ep_returns = np.zeros(vec_env.num_envs, dtype=np.float64)
         ep_lengths = np.zeros(vec_env.num_envs, dtype=np.int64)
+        ep_intrinsic = np.zeros(vec_env.num_envs, dtype=np.float64)
+        ep_components: list[dict[str, float]] = [dict() for _ in range(vec_env.num_envs)]
         completed_returns: list[float] = []
         completed_lengths: list[int] = []
+        completed_intrinsic: list[float] = []
+        completed_components: list[dict[str, float]] = []
+        moved_steps = 0
         exits = 0
         deaths = 0
 
@@ -405,10 +410,18 @@ class RecurrentPPO:
             boot_vals = self._compute_truncation_bootstrap(infos, trunc_only, next_hidden)
             next_enc_obs = self._encode(next_obs)
 
+            moved_mask = np.asarray(
+                [bool(info.get("moved", True)) for info in infos], dtype=np.float32
+            )
             if self.curiosity is not None:
                 done_t = torch.as_tensor(done_after, dtype=torch.bool, device=self.device)
                 int_rew = self.curiosity.compute_intrinsic_reward(
                     cur_enc_obs, next_enc_obs, action, done_t
+                )
+                # Turning in place changes every ego-centric ray and would otherwise
+                # farm novelty forever. Pay curiosity only when the player moved.
+                int_rew = int_rew * torch.as_tensor(
+                    moved_mask, dtype=torch.float32, device=self.device
                 )
                 total_rew = (
                     self.curiosity.config.ext_coef * torch.as_tensor(rewards, dtype=torch.float32, device=self.device)
@@ -433,13 +446,25 @@ class RecurrentPPO:
                 bootstrap_value=boot_vals,
             )
 
-            # Track extrinsic episode returns for clean curriculum/evaluation signals.
+            # Track extrinsic episode returns and per-component sums for clean
+            # curriculum/evaluation signals.
             ep_returns += rewards
             ep_lengths += 1
+            if int_rew is not None:
+                ep_intrinsic += int_rew.detach().cpu().numpy()
+            for i, info in enumerate(infos):
+                breakdown = info.get("reward_breakdown") or {}
+                for key, val in breakdown.items():
+                    if key == "moved":
+                        continue
+                    ep_components[i][key] = ep_components[i].get(key, 0.0) + float(val)
+                moved_steps += int(bool(info.get("moved", True)))
             for i in range(vec_env.num_envs):
                 if done_after[i]:
                     completed_returns.append(float(ep_returns[i]))
                     completed_lengths.append(int(ep_lengths[i]))
+                    completed_intrinsic.append(float(ep_intrinsic[i]))
+                    completed_components.append(dict(ep_components[i]))
                     fin_info = infos[i].get("final_info", infos[i])
                     if fin_info.get("exit_reached"):
                         exits += 1
@@ -447,18 +472,35 @@ class RecurrentPPO:
                         deaths += 1
                     ep_returns[i] = 0.0
                     ep_lengths[i] = 0
+                    ep_intrinsic[i] = 0.0
+                    ep_components[i] = {}
 
             cur_obs = next_obs
             cur_enc_obs = next_enc_obs
             cur_ep_start = torch.as_tensor(done_after, dtype=torch.bool, device=self.device)
             cur_hidden = _mask_hidden(next_hidden, cur_ep_start)
 
+        component_keys = sorted({k for c in completed_components for k in c})
+        component_return_means = (
+            {
+                key: float(np.mean([c.get(key, 0.0) for c in completed_components]))
+                for key in component_keys
+            }
+            if completed_components
+            else {}
+        )
         stats = {
             "completed_returns": completed_returns,
             "completed_lengths": completed_lengths,
             "exits": exits,
             "deaths": deaths,
             "int_reward_mean": float(buffer.intrinsic_rewards.mean().item()),
+            "intrinsic_return_mean": (
+                float(np.mean(completed_intrinsic)) if completed_intrinsic else 0.0
+            ),
+            "component_return_means": component_return_means,
+            "moved_fraction": moved_steps
+            / max(1, self.config.rollout_steps * vec_env.num_envs),
         }
         return cur_obs, cur_hidden, cur_ep_start, stats
 

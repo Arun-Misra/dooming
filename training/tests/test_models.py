@@ -86,7 +86,9 @@ def test_macro_actions_valid_and_non_contradictory():
     assert btns.shape == (4, 9)
     assert btns[0].sum() == 0
     assert btns[2, 7] == 1 and btns[2].sum() == 1
-    assert btns[3, 8] == 1 and btns[3].sum() == 1
+    # FORWARD_USE replaced SELECT_NEXT_WEAPON: forward + use, no weapon switch.
+    assert btns[3, 0] == 1 and btns[3, 7] == 1 and btns[3].sum() == 2
+    assert np.all(MACRO_ACTIONS[:, 8] == 0)
 
 
 def test_encode_obs_and_batch_shapes():
