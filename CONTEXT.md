@@ -107,7 +107,7 @@ Each person reports every phase in `notes/<name>.md` (see `AGENTS.md` §3).
 | 1 | reward shaping, subprocess vec envs, `train.py` CLI | maze port, tier layouts, vanilla multi-sector WAD writer, spike test | `obs.py` tensoriser, model forward pass, unit tests on fake obs | eval harness on `two_rooms`, random-baseline metrics table |
 | 2 | recurrent PPO + GAE + checkpoints, 50k-step smoke run | 500-map batch generation, domain randomisation, held-out seed suite | ego-grid ConvGRU, entity attention, latency budget check | wire trained weights into `submission/agent.py`, `validate.py` green |
 | 3 | curriculum ladder + replay mixing, tuning | tier-4 gauntlet generator, generation perf, map-suite freeze | RND/curiosity, normalisation stats exported with weights | per-tier metrics, ablation runs, per-tier report |
-| 4 | final training sweeps, hyperparameters | final map suite, regeneration docs | model freeze + export parity with `submission/model.py` | release `dev -> main`, LFS weights, `validate.py --docker`, 2-page brief |
+| 4 | final training sweeps, hyperparameters | final map suite, regeneration docs | model freeze + export parity with `submission/model.py` | release `dev -> master`, LFS weights, `validate.py --docker`, 2-page brief |
 
 ---
 

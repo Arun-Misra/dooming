@@ -2,10 +2,10 @@
 
 Branch: `arun` · Role: evaluation, submission, release manager
 Owns: `training/doomrl/evaluate.py`, `training/export.py`, `submission/agent.py`,
-`training/tests/test_agent.py`, releases of `main`.
+`training/tests/test_agent.py`, releases of `master`.
 
 Release manager duties: announce phase boundaries, run `validate.py` on `dev`,
-and merge `dev -> main` only when green.
+and merge `dev -> master` only when green.
 
 Rules: append to the phase you are working in, commit this file at least once per
 session, and complete the phase report before opening the phase PR to `dev`.
