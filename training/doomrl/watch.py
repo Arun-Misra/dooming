@@ -60,7 +60,7 @@ h1 span{color:var(--accent)}
         font-size:10px;letter-spacing:.14em;text-transform:uppercase}
 .labels span:nth-child(2){text-align:center}
 .labels span:last-child{text-align:right}
-.cards{display:grid;grid-template-columns:repeat(8,1fr);gap:8px;margin:12px 0 10px}
+.cards{display:grid;grid-template-columns:repeat(9,1fr);gap:8px;margin:12px 0 10px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0}
 .card b{display:block;font:600 14px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--text);
         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -90,6 +90,7 @@ h1 span{color:var(--accent)}
   <div class="card"><span>intrinsic</span><b id="m_int">-</b></div>
   <div class="card"><span>explore</span><b id="m_explore">-</b></div>
   <div class="card"><span>steps/s</span><b id="m_sps">-</b></div>
+  <div class="card"><span>attack</span><b id="m_attack">-</b></div>
 </div>
 <div class="status">
   <div><b id="f_ep">episode -</b> | step <b id="f_step">-</b> | total <b id="f_total">-</b>
@@ -135,6 +136,7 @@ async function tick(){
     $('m_int').textContent=pct(m.intrinsic_share);
     $('m_explore').textContent=num(m.reward_explore_return_mean,3);
     $('m_sps').textContent=num(m.sps,1);
+    $('m_attack').textContent=pct(m.attack_frac);
     const oc=$('f_outcome'); oc.className=f.outcome==='exit'?'ok':f.outcome==='died'?'bad':'';
   }catch(e){ $('conn').textContent='reconnecting'; }
 }
@@ -364,6 +366,7 @@ def _read_training_metrics(weights_path: str) -> dict[str, Any]:
         "sps",
         "reward_explore_return_mean",
         "reward_total_return_mean",
+        "attack_frac",
     )
     return {key: record.get(key) for key in keys}
 

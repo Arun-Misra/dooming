@@ -342,9 +342,9 @@ class DoomActorCritic(nn.Module):
 
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
-        # Near-identity at init; the model opens the gate only if the warp helps.
+        # Half-open at init so the warp gets gradient; the model can close it.
         self.warp_gate = nn.Parameter(
-            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), -4.0)
+            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), 0.0)
         )
         self.entity_encoder = EntityEncoder(96)
         self.vitals_encoder = VitalsEncoder(64)
