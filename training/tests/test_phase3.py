@@ -10,7 +10,13 @@ import numpy as np
 import pytest
 import torch
 
-from training.doomrl.curriculum import STAGES, CurriculumConfig, CurriculumManager, StageGate
+from training.doomrl.curriculum import (
+    STAGES,
+    CurriculumConfig,
+    CurriculumManager,
+    StageGate,
+    scaled_stage_gates,
+)
 from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity, RunningMeanStd
 from training.doomrl.models import DoomActorCritic
 from training.doomrl.obs import encode_obs
@@ -80,6 +86,17 @@ def test_intrinsic_curiosity_masks_done_and_updates_predictors():
     assert first_loss is not None and last_loss is not None
     assert last_loss < first_loss
     assert all(math.isfinite(v) for v in metrics.values())
+
+
+def test_scaled_stage_gates_fit_a_short_run():
+    gates = scaled_stage_gates(160_000, 20)
+    cumulative = sum(g.max_steps or 0 for g in gates[:-1])
+    # A 30-minute, 20-env run is ~160k steps; it must reach gauntlet with
+    # time left, and warmup must get at least one full episode per worker.
+    assert cumulative < 160_000
+    assert gates[0].max_steps >= 600 * 20
+    assert gates[3].max_steps == 32_000
+    assert gates[-1].max_steps is None
 
 
 def test_curriculum_promotion_and_replay_mixing():

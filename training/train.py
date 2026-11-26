@@ -18,16 +18,34 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from training.doomrl.curriculum import STAGES, CurriculumConfig, CurriculumManager, StageGate
-from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity
-from training.doomrl.models import DoomActorCritic
-from training.doomrl.ppo import PPOConfig, RecurrentPPO, RolloutBuffer, load_checkpoint, save_checkpoint
+# Windows/macOS spawn re-imports this module in every env worker. Keep the
+# worker import light: torch and the training-only modules are only needed in
+# the parent. Loading torch in 20 workers exhausts the paging file.
+if __name__ != "__mp_main__":
+    import torch
+
+    from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity
+    from training.doomrl.models import DoomActorCritic
+    from training.doomrl.ppo import (
+        PPOConfig,
+        RecurrentPPO,
+        RolloutBuffer,
+        load_checkpoint,
+        save_checkpoint,
+    )
+
+from training.doomrl.curriculum import (
+    STAGES,
+    CurriculumConfig,
+    CurriculumManager,
+    StageGate,
+    scaled_stage_gates,
+)
 from training.doomrl.reward import (
     MultiMapDoomEnv,
     RewardConfig,
@@ -66,26 +84,26 @@ __all__ = [
 
 HYPERPARAM_PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5},
-        "intrinsic": {"int_coef": 0.20, "rnd_weight": 0.5, "forward_weight": 0.5},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "intrinsic": {"int_coef": 0.02, "int_coef_final": 0.005, "rnd_weight": 0.5, "forward_weight": 0.5},
         "reward": {},
         "replay_mix": 0.25,
     },
     "high_explore": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 2.5e-4, "ent_coef": 0.035, "clip_coef": 0.2, "vf_coef": 0.5},
-        "intrinsic": {"int_coef": 0.35, "rnd_weight": 0.6, "forward_weight": 0.4},
-        "reward": {"exploration_reward": 0.25, "key_reward": 4.0, "locked_door_reward": 2.5},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 2.5e-4, "ent_coef": 0.01, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "intrinsic": {"int_coef": 0.03, "int_coef_final": 0.008, "rnd_weight": 0.6, "forward_weight": 0.4},
+        "reward": {"exploration_reward": 0.06, "key_reward": 3.5, "locked_door_reward": 3.0},
         "replay_mix": 0.30,
     },
     "combat_focus": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.015, "clip_coef": 0.15, "vf_coef": 0.5},
-        "intrinsic": {"int_coef": 0.15, "rnd_weight": 0.4, "forward_weight": 0.6},
-        "reward": {"kill_reward": 2.5, "damage_dealt_scale": 0.015, "damage_taken_scale": -0.03},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.15, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "intrinsic": {"int_coef": 0.01, "int_coef_final": 0.003, "rnd_weight": 0.4, "forward_weight": 0.6},
+        "reward": {"kill_reward": 2.5, "damage_taken_scale": -0.03},
         "replay_mix": 0.25,
     },
     "fast_smoke": {
-        "ppo": {"rollout_steps": 32, "num_minibatches": 2, "chunk_len": 16, "update_epochs": 2, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5},
-        "intrinsic": {"int_coef": 0.20, "rnd_weight": 0.5, "forward_weight": 0.5},
+        "ppo": {"rollout_steps": 32, "num_minibatches": 2, "chunk_len": 16, "update_epochs": 2, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "intrinsic": {"int_coef": 0.02, "int_coef_final": 0.005, "rnd_weight": 0.5, "forward_weight": 0.5},
         "reward": {},
         "replay_mix": 0.25,
     },
@@ -410,7 +428,10 @@ def run_ppo_training(
     curriculum: CurriculumManager | None = None
     tier_pools: dict[str, list[str]] | None = None
     if config.curriculum:
-        curr_cfg = curriculum_config or CurriculumConfig(replay_mix_prob=config.replay_mix)
+        curr_cfg = curriculum_config or CurriculumConfig(
+            replay_mix_prob=config.replay_mix,
+            gates=scaled_stage_gates(config.total_steps, config.num_envs),
+        )
         curriculum = CurriculumManager(curr_cfg, start_stage=config.start_stage)
         tier_pools = discover_tier_pools(config, run_name)
         maps: list[Path] = []
@@ -447,6 +468,8 @@ def run_ppo_training(
 
     model = DoomActorCritic(use_depth=config.use_depth)
     trainer = RecurrentPPO(model, ppo_cfg, device=device, curiosity=curiosity)
+    int_coef_start = curiosity.config.int_coef if curiosity is not None else 0.0
+    int_coef_final = curiosity.config.int_coef_final if curiosity is not None else 0.0
 
     start_step = 0
     start_update = 0
@@ -490,7 +513,16 @@ def run_ppo_training(
     total_episodes = 0
     total_exits = 0
     total_deaths = 0
-    best_score = (-1, float("-inf"))
+    # Harder tiers carry more weight in the competition, so a 20% exit rate on
+    # gauntlet must beat a 70% exit rate on warmup.
+    stage_weights = {
+        "warmup": 0.2,
+        "combat": 0.5,
+        "exploration": 0.8,
+        "progression": 1.0,
+        "gauntlet": 1.2,
+    }
+    best_score = (-float("inf"), float("-inf"))
     last_losses: dict[str, float] = {}
     latest_ckpt = ckpt_dir / "latest.pt"
     best_ckpt = ckpt_dir / "best.pt"
@@ -504,12 +536,18 @@ def run_ppo_training(
         with metrics_path.open(log_mode, encoding="utf-8") as log_f:
             for u in range(1, num_updates + 1):
                 update_idx = start_update + u
+                progress = (update_idx - 1) / max(1, total_target_updates)
+                if curiosity is not None:
+                    # RMS-normalised novelty never decays on its own; anneal it so
+                    # late training optimises exits rather than novelty.
+                    curiosity.set_int_coef(
+                        int_coef_start + (int_coef_final - int_coef_start) * progress
+                    )
                 obs, hidden, episode_start, rstats = trainer.collect_rollout(
                     vec, obs, hidden, episode_start, buffer
                 )
                 global_step += steps_per_update
 
-                progress = (update_idx - 1) / max(1, total_target_updates)
                 last_losses = trainer.update(
                     buffer, obs, hidden, episode_start, progress=progress
                 )
@@ -540,6 +578,10 @@ def run_ppo_training(
                 mean_ret = float(np.mean(recent_returns)) if recent_returns else 0.0
                 mean_len = float(np.mean(recent_lengths)) if recent_lengths else 0.0
                 elapsed = max(1e-6, time.perf_counter() - start_time)
+                component_returns = rstats.get("component_return_means") or {}
+                intrinsic_return_mean = float(rstats.get("intrinsic_return_mean", 0.0))
+                total_component = float(component_returns.get("total", 0.0))
+                exit_component = float(component_returns.get("exit", 0.0))
 
                 rec: dict[str, Any] = {
                     "update": update_idx,
@@ -551,9 +593,21 @@ def run_ppo_training(
                     "mean_length": mean_len,
                     "sps": round((global_step - start_step) / elapsed, 1),
                     "intrinsic_reward_mean": round(float(rstats.get("int_reward_mean", 0.0)), 5),
+                    "intrinsic_return_mean": round(intrinsic_return_mean, 5),
+                    "moved_fraction": round(float(rstats.get("moved_fraction", 0.0)), 4),
+                    "attack_frac": round(float(rstats.get("attack_frac", 0.0)), 4),
                     "device": device,
                     **last_losses,
                 }
+                if abs(total_component) > 1e-6:
+                    rec["exit_share"] = round(exit_component / abs(total_component), 4)
+                    rec["intrinsic_share"] = round(
+                        abs(intrinsic_return_mean)
+                        / (abs(total_component) + abs(intrinsic_return_mean)),
+                        4,
+                    )
+                for key, value in component_returns.items():
+                    rec[f"reward_{key}_return_mean"] = round(float(value), 4)
                 if curriculum is not None:
                     rec["curriculum_stage"] = curriculum.current_stage
                     rec["curriculum_stage_steps"] = curriculum.stage_steps
@@ -589,12 +643,15 @@ def run_ppo_training(
                         curriculum=curriculum,
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
+                cur_stage = curriculum.current_stage if curriculum is not None else "warmup"
                 cur_stage_idx = curriculum.stage_idx if curriculum is not None else 0
                 exit_rate = float(curriculum.rolling_exit_rate) if curriculum is not None else 0.0
-                # Select on measured progress, not on how far the curriculum has walked:
-                # stage index rises on a timer and would otherwise pin `best.pt` to the
-                # latest (possibly worse) policy.
-                cur_score = (exit_rate, mean_ret)
+                # Weight by tier difficulty: an exit on gauntlet is worth more than
+                # one on warmup, and the rolling exit rate resets on promotion.
+                # Do not add a free stage bonus: a new stage with 0 exits must not
+                # overwrite a warmup policy that actually exits.
+                stage_weight = stage_weights.get(cur_stage, 1.0)
+                cur_score = (stage_weight * exit_rate, mean_ret)
                 if recent_returns and cur_score >= best_score:
                     best_score = cur_score
                     save_checkpoint(
@@ -683,7 +740,10 @@ def run_hyperparam_sweep(
         )
         curr_cfg = curriculum_config
         if trial_cfg.curriculum and curr_cfg is None:
-            curr_cfg = CurriculumConfig(replay_mix_prob=p["replay_mix"])
+            curr_cfg = CurriculumConfig(
+                replay_mix_prob=p["replay_mix"],
+                gates=scaled_stage_gates(trial_cfg.total_steps, trial_cfg.num_envs),
+            )
         summary = run_ppo_training(
             trial_cfg,
             ppo_config=p["ppo_config"],
@@ -768,9 +828,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--chunk-len", type=int, default=32, help="Truncated BPTT sequence chunk length")
     parser.add_argument("--update-epochs", type=int, default=4, help="PPO epochs per rollout")
     parser.add_argument("--lr", type=float, default=3e-4, help="Adam learning rate")
-    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
-    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
-    parser.add_argument("--ent-coef", type=float, default=0.02, help="Entropy bonus coefficient")
+    parser.add_argument("--gamma", type=float, default=0.995, help="Discount factor")
+    parser.add_argument("--gae-lambda", type=float, default=0.98, help="GAE lambda")
+    parser.add_argument("--ent-coef", type=float, default=0.005, help="Entropy bonus coefficient")
 
     # Phase 3 curriculum + curiosity flags
     parser.add_argument("--curriculum", action="store_true", default=False, help="Enable 5-stage tier curriculum")
@@ -779,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage-min-steps", type=int, default=None, help="Override min_steps for all stages")
     parser.add_argument("--stage-exit-rate", type=float, default=None, help="Override target_exit_rate for stages")
     parser.add_argument("--curiosity", action="store_true", default=False, help="Enable RND + dynamics curiosity")
-    parser.add_argument("--int-coef", type=float, default=0.25, help="Scale on normalised intrinsic reward")
+    parser.add_argument("--int-coef", type=float, default=0.02, help="Scale on normalised intrinsic reward")
     parser.add_argument("--rnd-weight", type=float, default=0.5, help="Weight on RND error in intrinsic reward")
     parser.add_argument("--forward-weight", type=float, default=0.5, help="Weight on forward error in intrinsic reward")
 
@@ -834,7 +894,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.sweep:
         curr_cfg = None
         if args.curriculum and (args.stage_min_steps is not None or args.stage_exit_rate is not None):
-            default_curr = CurriculumConfig(replay_mix_prob=args.replay_mix)
+            default_curr = CurriculumConfig(
+                replay_mix_prob=args.replay_mix,
+                gates=scaled_stage_gates(config.total_steps, config.num_envs),
+            )
             gates = tuple(
                 StageGate(
                     stage=g.stage,
@@ -882,7 +945,10 @@ def main(argv: list[str] | None = None) -> int:
         config.replay_mix = replay_mix
         curr_cfg = None
         if args.curriculum:
-            default_curr = CurriculumConfig(replay_mix_prob=replay_mix)
+            default_curr = CurriculumConfig(
+                replay_mix_prob=replay_mix,
+                gates=scaled_stage_gates(config.total_steps, config.num_envs),
+            )
             if args.stage_min_steps is not None or args.stage_exit_rate is not None:
                 gates = tuple(
                     StageGate(

@@ -51,11 +51,13 @@ def test_reward_shaper_keys_doors_exploration_combat_and_exit():
         key_reward=3.0,
         door_reward=0.75,
         kill_reward=1.5,
-        damage_dealt_scale=0.01,
         damage_taken_scale=-0.02,
         exploration_reward=0.2,
         exploration_cell_size=64.0,
         step_penalty=-0.01,
+        survival_reward=0.0,
+        pickup_reward=0.0,
+        wasted_shot_penalty=0.0,
     )
     shaper = RewardShaper(cfg, max_steps=10)
     obs0 = _make_obs(health=100.0)
@@ -93,9 +95,8 @@ def test_reward_shaper_keys_doors_exploration_combat_and_exit():
     assert b2["key"] == pytest.approx(3.0)
     assert b2["door"] == pytest.approx(0.75)
     assert b2["kill"] == pytest.approx(1.5)
-    assert b2["damage_dealt"] == pytest.approx(0.25)
     assert b2["damage_taken"] == pytest.approx(-0.20)
-    assert r2 == pytest.approx(0.2 + 3.0 + 0.75 + 1.5 + 0.25 - 0.20 - 0.01)
+    assert r2 == pytest.approx(0.2 + 3.0 + 0.75 + 1.5 - 0.20 - 0.01)
 
     # Reaching the exit at step 3/10 with 90 health awards exit + health + time bonuses.
     r3, b3 = shaper.step(obs2, 1.0, True, False, {"exit_reached": True}, priv2)

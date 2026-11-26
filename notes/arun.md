@@ -175,3 +175,54 @@ session, and complete the phase report before opening the phase PR to `dev`.
   validation.
 - Final numbers (score, size, latency): weights 3.19 MB LFS; repo far below 1 GB;
   p50 2.4 ms / p99 4.4 ms on CPU.
+
+## Reward & penalty rework (2026-11-27)
+
+- Audited the reward stack against `docs/EVALUATION.md` with two read-only agents and
+  measured real generated episodes. Current return was exit 7.5-36%, intrinsic 41-53%,
+  exploration 21-26%: the exit was not the largest term, and exploration/intrinsic
+  reset every episode on the same WAD.
+- Implemented on `arun`:
+  - `RewardConfig`: exit 20, time bonus 4, death -6, door 0.5/locked 3.0, exploration
+    0.04 per 96-unit map cell, step -0.003, no dead `damage_dealt`/`clip_step_reward`.
+  - `RewardShaper`: non-door ceiling rises pay 0; `door_lock` unavailable warns and
+    falls back to generic; health bonus clamped to one bar; exit latch; `moved` flag;
+    exploration persists across the 4 episodes on one WAD.
+  - `IntrinsicConfig`: 0.02 -> 0.005 linear anneal; PPO gates intrinsic on movement
+    so spinning cannot farm novelty.
+  - PPO: gamma 0.995, gae_lambda 0.98; per-episode component sums, exit/intrinsic
+    shares, moved fraction in `metrics.jsonl`.
+  - Curriculum: `max_steps` scaled to the run budget (2/3/5/20%), progression gets
+    20% of a 3M run instead of 8%; `best.pt` is stage-weighted.
+  - Actions: `SELECT_NEXT_WEAPON` replaced by `FORWARD_USE` in both model copies
+    (22 actions, same policy-head shape) so the exit switch and doors can be used
+    while walking into them.
+  - Eval: held-out 1M+ seeds by default; reports shaped return and exit share
+    alongside the raw env return.
+- Verified: `pytest training/tests -q` -> 92 passed; progression map reports
+  `door_lock > 0`; `validate.py` PASS (environment warnings only).
+- Throughput measured on this laptop: ~35 steps/s at 7 envs (~4.6 steps/s/env).
+  A 150k baseline would take ~70 minutes, so it was stopped; 30 minutes is
+  ~60k steps at 7 envs. Launched one 20-env run (~160k steps) instead of three
+  7-env runs.
+- Spawn fix: every worker re-imported `training.train` (torch at module level),
+  which exhausted the Windows paging file at 20 workers. Torch and the heavy
+  training modules are now imported only in the parent (`__name__ !=
+  "__mp_main__"`); a 20-worker dry run passes.
+- Curriculum caps are scaled fractions of the run budget (2/3/5/20%); the fixed
+  floors were removed because they kept a 160k run out of gauntlet.
+- Pending: 30-minute `run_balanced_30m_v2`; export/eval after it stops.
+
+## Evaluation contract (locked)
+
+- Hidden suite: unseen maps, 4 tiers (Combat, Exploration, Progression,
+  Gauntlet), fixed seeds, tick cap ~2,100-4,200.
+- Score: exit largest + health/time efficiency; keycards, doors, locked doors;
+  unique areas; kills; penalties for damage taken and dying early; tier-weighted.
+- Limits: 60 s init, 10 s reset, 10 s first `act`, 5 s subsequent `act`,
+  ~40 ms/decision budget; crash/timeout => player stands still, penalties apply.
+- Current compliance (`validate.py`): init 6.3 s; p50 6.1 ms, p99 17.4 ms,
+  max 35 ms; ~398 MB VRAM; repo 3.9 MB; 92 tests green.
+- Gaps to keep in mind: training uses `episode_ticks=2100` while hidden tier 4
+  may use 4,200; exit switch is invisible to rays; deterministic argmax can
+  stall; the gated warp must be measured again after activation.

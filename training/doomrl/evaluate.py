@@ -33,8 +33,10 @@ from pathlib import Path
 import numpy as np
 
 from doom_env import make_env
+from training.doomrl.reward import RewardConfig, ShapedDoomEnv
 from training.mapgen import TIERS as MAP_TIERS
 from training.mapgen import generate_layout, write_wad
+from training.mapgen.batch import EVAL_SEED_BASE, HELD_OUT_SEEDS
 
 COVERAGE_CELL = 64.0  # map units, only used for the "unique cells" metric
 DEFAULT_TIERS = ("combat", "exploration", "progression", "gauntlet")
@@ -66,6 +68,8 @@ class EpisodeResult:
     outcome: str
     steps: int
     total_reward: float
+    shaped_return: float
+    exit_share: float
     kills: int
     damage_taken: float
     keys: int
@@ -120,15 +124,27 @@ def parse_variant(text: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------- episodes
-def run_episode(env, agent, seed: int) -> dict:
+def run_episode(env, agent, seed: int, *, stochastic: bool = False) -> dict:
     obs, _ = env.reset(seed=seed)
     agent.reset()
     visited: set[tuple[int, int]] = set()
-    total, steps, min_health = 0.0, 0, float("inf")
+    raw_total, shaped_total, steps, min_health = 0.0, 0.0, 0, float("inf")
+    exit_component, total_component = 0.0, 0.0
 
     while True:
-        obs, reward, terminated, truncated, _ = env.step(agent.act(obs))
-        total += float(reward)
+        if stochastic:
+            try:
+                action = agent.act(obs, stochastic=True)
+            except TypeError:
+                action = agent.act(obs)
+        else:
+            action = agent.act(obs)
+        obs, reward, terminated, truncated, info = env.step(action)
+        raw_total += float(info.get("raw_reward", reward))
+        shaped_total += float(reward)
+        breakdown = info.get("reward_breakdown") or {}
+        exit_component += float(breakdown.get("exit", 0.0))
+        total_component += float(breakdown.get("total", 0.0))
         steps += 1
         state = env.privileged_state()
         visited.add((int(state["x"] // COVERAGE_CELL), int(state["y"] // COVERAGE_CELL)))
@@ -137,10 +153,17 @@ def run_episode(env, agent, seed: int) -> dict:
             break
 
     outcome = "exit" if state["exit_reached"] else ("died" if state["dead"] else "tick cap")
+    exit_share = (
+        min(1.0, exit_component / abs(total_component))
+        if abs(total_component) > 1e-6
+        else 0.0
+    )
     return {
         "outcome": outcome,
         "steps": steps,
-        "total_reward": total,
+        "total_reward": raw_total,
+        "shaped_return": shaped_total,
+        "exit_share": exit_share,
         "kills": state["kills"],
         "damage_taken": state["damage_taken"],
         "keys": int(np.sum(state["keys"])),
@@ -150,11 +173,16 @@ def run_episode(env, agent, seed: int) -> dict:
 
 
 def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
-             device: str = "cpu") -> list[EpisodeResult]:
+             device: str = "cpu", *, stochastic: bool = False) -> list[EpisodeResult]:
     factory = variant_factory(spec, device)
     results: list[EpisodeResult] = []
     for map_spec in specs:
-        env = make_env(map_spec.wad, map_spec.map_name, episode_ticks=map_spec.ticks)
+        raw_env = make_env(map_spec.wad, map_spec.map_name, episode_ticks=map_spec.ticks)
+        env = ShapedDoomEnv(
+            raw_env,
+            RewardConfig(),
+            max_steps=max(1, map_spec.ticks // 4),
+        )
         try:
             # One agent per map: on CUDA this loads weights once instead of per seed.
             agent = factory(env.observation_space, env.action_space, seeds[0] if seeds else 0)
@@ -162,7 +190,7 @@ def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
                 reseed = getattr(agent, "reseed", None)
                 if reseed is not None:
                     reseed(seed)
-                metrics = run_episode(env, agent, seed)
+                metrics = run_episode(env, agent, seed, stochastic=stochastic)
                 results.append(EpisodeResult(
                     variant=variant,
                     tier=map_spec.tier,
@@ -180,6 +208,8 @@ def _row(name: str, rows: list[EpisodeResult]) -> str:
     n = len(rows)
     return (
         f"| {name} | {n} | {100 * sum(r.outcome == 'exit' for r in rows) / n:.0f}% "
+        f"| {100 * np.mean([r.exit_share for r in rows]):.0f}% "
+        f"| {np.mean([r.shaped_return for r in rows]):.2f} "
         f"| {np.mean([r.total_reward for r in rows]):.2f} "
         f"| {np.mean([r.kills for r in rows]):.1f} "
         f"| {np.mean([r.damage_taken for r in rows]):.0f} "
@@ -192,8 +222,8 @@ def _row(name: str, rows: list[EpisodeResult]) -> str:
 def summarize(results: list[EpisodeResult]) -> str:
     """Markdown table: one row per (variant, tier) plus a per-variant overall row."""
     header = (
-        "| Variant | Tier | Episodes | Exit | Return | Kills | Damage | Keys | Steps | Cells |\n"
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Variant | Tier | Episodes | Exit | Exit share | Shaped | Raw | Kills | Damage | Keys | Steps | Cells |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     )
     lines = [header]
     tiers = list(dict.fromkeys(r.tier for r in results))
@@ -225,14 +255,28 @@ def build_report(results: list[EpisodeResult], args: argparse.Namespace) -> str:
     )
 
 
-def generated_specs(tiers, per_tier: int, ticks: int, seed0: int = 0) -> list[MapSpec]:
+def generated_specs(
+    tiers,
+    per_tier: int,
+    ticks: int,
+    seed0: int | None = None,
+) -> list[MapSpec]:
+    """Generate eval maps. ``seed0=None`` uses the held-out 1M+ seeds."""
     out = Path(tempfile.mkdtemp(prefix="doom-eval-"))
     specs: list[MapSpec] = []
     for ti, tier in enumerate(tiers):
         if tier not in MAP_TIERS:
             raise ValueError(f"unknown tier {tier!r}; expected one of {MAP_TIERS}")
-        for i in range(per_tier):
-            layout = generate_layout(tier, seed=seed0 + 1000 * ti + i)
+        if seed0 is None:
+            base = HELD_OUT_SEEDS[tier]
+            seeds = [
+                base[i] if i < len(base) else EVAL_SEED_BASE + ti * 10_000 + i
+                for i in range(per_tier)
+            ]
+        else:
+            seeds = [seed0 + 1000 * ti + i for i in range(per_tier)]
+        for i, seed in enumerate(seeds):
+            layout = generate_layout(tier, seed=seed)
             path = write_wad(layout, out / f"{tier}_{i}.wad")
             specs.append(MapSpec(str(path), "MAP01", ticks, tier))
     return specs
@@ -251,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
                         metavar="NAME=SPEC", help="repeatable; SPEC is random or agent:WEIGHTS_DIR")
     parser.add_argument("--json", help="write per-episode results here")
     parser.add_argument("--report", help="write the markdown report here")
+    parser.add_argument("--stochastic", action="store_true",
+                        help="sample agent actions instead of argmax")
     parser.add_argument("--device", default="auto",
                         help="agent compute device: auto | cpu | cuda | cuda:N")
     args = parser.parse_args(argv)
@@ -263,7 +309,16 @@ def main(argv: list[str] | None = None) -> int:
     variants = [parse_variant(text) for text in (args.variant or ["random"])]
     results: list[EpisodeResult] = []
     for name, spec in variants:
-        results.extend(evaluate(name, spec, specs, args.seeds, device=args.device))
+        results.extend(
+            evaluate(
+                name,
+                spec,
+                specs,
+                args.seeds,
+                device=args.device,
+                stochastic=args.stochastic,
+            )
+        )
 
     report = build_report(results, args)
     print(report)
