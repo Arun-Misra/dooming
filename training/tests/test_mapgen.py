@@ -307,6 +307,15 @@ def test_frozen_suite_and_sha256_verification(tmp_path: Path):
     assert not ok_bad and len(errors_bad) == 1
 
 
+def test_frozen_suite_reproducibility(tmp_path: Path):
+    seq_dir = tmp_path / "seq"
+    par_dir = tmp_path / "par"
+    seq = generate_frozen_suite(seq_dir, train_count=10, eval_seeds_per_tier=2, workers=1)
+    par = generate_frozen_suite(par_dir, train_count=10, eval_seeds_per_tier=2, workers=2)
+    assert [r.sha256 for r in seq["train"]] == [r.sha256 for r in par["train"]]
+    assert [r.sha256 for r in seq["eval"]] == [r.sha256 for r in par["eval"]]
+
+
 def test_tier3_map_loads_and_exposes_semantics(tmp_path: Path):
     pytest.importorskip("vizdoom")
     doom_env = pytest.importorskip("doom_env")
