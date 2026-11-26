@@ -33,7 +33,8 @@ class RewardConfig:
     kill_reward: float = 2.0
     pickup_reward: float = 0.1
     survival_reward: float = 0.005
-    wasted_shot_penalty: float = -0.02
+    use_reward: float = 0.05
+    wasted_shot_penalty: float = -0.05
     damage_taken_scale: float = -0.02
     exploration_reward: float = 0.06
     exploration_cell_size: float = 96.0
@@ -252,14 +253,19 @@ class RewardShaper:
         r_dmg_taken = taken_delta * cfg.damage_taken_scale
         r_survival = 0.0 if dead else cfg.survival_reward
 
-        # Wasted ammo: firing with no enemy in any ray costs a small penalty.
+        # Wasted ammo / door use: shape the USE and ATTACK edges from rays.
         r_attack = 0.0
+        r_use = 0.0
         if action is not None:
             buttons = np.asarray(action).reshape(-1)
+            hit_types = np.asarray(obs["rays"]["hit_type"])
             fired = buttons.size > 6 and bool(buttons[6])
-            enemy_hit = bool((np.asarray(obs["rays"]["hit_type"]) == 4).any())
+            enemy_hit = bool((hit_types == 4).any())
             if fired and not enemy_hit:
                 r_attack = cfg.wasted_shot_penalty
+            used = buttons.size > 7 and bool(buttons[7])
+            if used and bool((hit_types == 2).any()):
+                r_use = cfg.use_reward
 
         # 5. Terminal outcomes (exit & death), each paid at most once.
         r_exit = 0.0
@@ -298,6 +304,7 @@ class RewardShaper:
             + r_pickup
             + r_survival
             + r_attack
+            + r_use
             + r_dmg_taken
             + r_time
         )
@@ -312,6 +319,7 @@ class RewardShaper:
             "pickup": float(r_pickup),
             "survival": float(r_survival),
             "attack": float(r_attack),
+            "use": float(r_use),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
             "moved": 1.0 if moved else 0.0,

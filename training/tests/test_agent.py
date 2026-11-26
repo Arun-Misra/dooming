@@ -60,7 +60,7 @@ def test_checkpoint_payload_matches_submission_model(tmp_path):
 
     assert {"model_state_dict", "model_config", "obs_norm_stats"} <= set(blob)
     assert blob["trained"] is False
-    assert blob["model_config"]["num_actions"] == 22
+    assert blob["model_config"]["num_actions"] == 23
     assert len(blob["obs_norm_stats"]["vitals_scale"]) == 17
     assert blob["obs_norm_stats"]["clip_range"] == 10.0
 
@@ -69,5 +69,5 @@ def test_checkpoint_payload_matches_submission_model(tmp_path):
 
     policy, norm_stats, macro = load_policy(weights)
     assert isinstance(policy, DoomPolicy)
-    assert macro.shape == (22, 9)
+    assert macro.shape == (23, 9)
     assert len(norm_stats["vitals_scale"]) == 17

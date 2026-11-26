@@ -45,6 +45,7 @@ MACRO_ACTION_SPECS: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("FORWARD_TURN_RIGHT_ATTACK",  (1, 0, 0, 0, 0, 1, 1, 0, 0)),
     ("USE",                        (0, 0, 0, 0, 0, 0, 0, 1, 0)),
     ("FORWARD_USE",                (1, 0, 0, 0, 0, 0, 0, 1, 0)),
+    ("SELECT_NEXT_WEAPON",         (0, 0, 0, 0, 0, 0, 0, 0, 1)),
 )
 
 NUM_MACRO_ACTIONS = len(MACRO_ACTION_SPECS)

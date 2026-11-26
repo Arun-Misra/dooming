@@ -72,6 +72,7 @@ MACRO_ACTION_SPECS: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("FORWARD_TURN_RIGHT_ATTACK",  (1, 0, 0, 0, 0, 1, 1, 0, 0)),
     ("USE",                        (0, 0, 0, 0, 0, 0, 0, 1, 0)),
     ("FORWARD_USE",                (1, 0, 0, 0, 0, 0, 0, 1, 0)),
+    ("SELECT_NEXT_WEAPON",         (0, 0, 0, 0, 0, 0, 0, 0, 1)),
 )
 NUM_MACRO_ACTIONS = len(MACRO_ACTION_SPECS)
 MACRO_ACTIONS = np.array([vec for _, vec in MACRO_ACTION_SPECS], dtype=np.int8)
@@ -506,10 +507,24 @@ def load_policy(
         hidden_dim=int(cfg.get("hidden_dim", 256)),
         num_actions=int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
     ).to(device)
-    missing, unexpected = policy.load_state_dict(state_dict, strict=False)
-    if missing or unexpected:
-        # Warm-start: an older checkpoint may lack the gated spatial-warp
-        # parameter. It stays at its near-identity initial value.
-        print(f"policy warm-start: missing={sorted(missing)} unexpected={sorted(unexpected)}")
+    current = policy.state_dict()
+    missing: list[str] = []
+    for key, value in state_dict.items():
+        target = current.get(key)
+        if target is None:
+            missing.append(key)
+            continue
+        if target.shape == value.shape:
+            target.copy_(value)
+        elif key == "policy_head.weight" and value.shape[0] <= target.shape[0]:
+            target[: value.shape[0]].copy_(value)
+        elif key == "policy_head.bias" and value.shape[0] <= target.shape[0]:
+            target[: value.shape[0]].copy_(value)
+            target[value.shape[0] :] = -2.0
+        else:
+            missing.append(key)
+    policy.load_state_dict(current)
+    if missing:
+        print(f"policy warm-start: kept initialization for {sorted(missing)}")
     policy.eval()
     return policy, norm_stats, MACRO_ACTIONS

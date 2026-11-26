@@ -74,21 +74,21 @@ def test_obs_constants_match_contract():
 
 
 def test_macro_actions_valid_and_non_contradictory():
-    assert NUM_MACRO_ACTIONS == 22
-    assert MACRO_ACTIONS.shape == (22, 9)
+    assert NUM_MACRO_ACTIONS == 23
+    assert MACRO_ACTIONS.shape == (23, 9)
     assert MACRO_ACTIONS.dtype == np.int8
     assert np.all((MACRO_ACTIONS == 0) | (MACRO_ACTIONS == 1))
     assert np.all((MACRO_ACTIONS[:, 0] & MACRO_ACTIONS[:, 1]) == 0)
     assert np.all((MACRO_ACTIONS[:, 2] & MACRO_ACTIONS[:, 3]) == 0)
     assert np.all((MACRO_ACTIONS[:, 4] & MACRO_ACTIONS[:, 5]) == 0)
 
-    btns = macro_to_buttons(np.array([0, 1, 20, 21]))
-    assert btns.shape == (4, 9)
+    btns = macro_to_buttons(np.array([0, 1, 20, 21, 22]))
+    assert btns.shape == (5, 9)
     assert btns[0].sum() == 0
     assert btns[2, 7] == 1 and btns[2].sum() == 1
     # FORWARD_USE replaced SELECT_NEXT_WEAPON: forward + use, no weapon switch.
     assert btns[3, 0] == 1 and btns[3, 7] == 1 and btns[3].sum() == 2
-    assert np.all(MACRO_ACTIONS[:, 8] == 0)
+    assert btns[4, 8] == 1 and btns[4].sum() == 1
 
 
 def test_encode_obs_and_batch_shapes():
@@ -462,6 +462,7 @@ def test_export_parity_eager_submission_and_agent(tmp_path, monkeypatch):
     rng = np.random.default_rng(314)
     h_eager = eager.init_hidden(1)
     h_sub = sub_policy.init_hidden(1)
+    prev = torch.zeros(1, 9)
 
     for step in range(8):
         raw = _fake_obs(rng, all_masked=(step % 2 == 1))
@@ -469,8 +470,8 @@ def test_export_parity_eager_submission_and_agent(tmp_path, monkeypatch):
         enc_s = sub_encode_obs(raw, include_depth=False, norm_stats=norm_stats)
 
         with torch.no_grad():
-            le, ve, h_eager = eager(enc_e, h_eager)
-            ls, vs, h_sub = sub_policy(enc_s, h_sub)
+            le, ve, h_eager = eager(enc_e, h_eager, prev_buttons=prev)
+            ls, vs, h_sub = sub_policy(enc_s, h_sub, prev_buttons=prev)
 
         assert torch.allclose(le, ls, atol=1e-6)
         assert torch.allclose(ve, vs, atol=1e-6)
@@ -481,3 +482,4 @@ def test_export_parity_eager_submission_and_agent(tmp_path, monkeypatch):
         eager_btn = macro_to_buttons(int(le.argmax(dim=-1).item()))
         if eager_btn[7] == 0:
             np.testing.assert_array_equal(agent_btn, eager_btn)
+        prev = torch.as_tensor(agent_btn, dtype=torch.float32).unsqueeze(0)
