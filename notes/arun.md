@@ -348,3 +348,13 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Online full-model BC on 100 fresh big2000 combat maps is running as the last
   representation test; the current submission remains BC-combat, tier-1 exit
   25%, validated.
+## Final scale test result (2026-11-27)
+- Full-model online BC on 100 fresh big2000 combat maps: 86/100 training
+  exits, CE 0.0089. Held-out combat: 0/4 exits, 57 cells, 4.2 kills.
+- Combined with the teacher/student diagnostic (teacher exits 3/4 held-out
+  combat; student teacher-forcing top1 0.416), this proves the failure is
+  observation aliasing / no global map, not reward, data volume, or optimizer.
+- The local ray/entity/ConvGRU representation cannot identify the expert's
+  global BFS action on unseen layouts. A global occupancy map or RGB feature
+  branch (with substantially more RGB data/permission) is required.
+- Submission remains BC-combat, tier-1 exit 25%, validate PASS, pushed.
