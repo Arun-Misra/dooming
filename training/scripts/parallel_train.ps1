@@ -5,6 +5,10 @@
 # Three presets train concurrently (all headless, as the engine always is during
 # training); the browser viewer follows run_balanced/latest.pt and reloads the policy
 # whenever a new checkpoint lands. Everything is killed after -Minutes.
+# Keep -TotalSteps close to what fits in -Minutes: curriculum caps and the LR
+# anneal are fractions of it, and a huge value keeps the agent in warmup forever.
+# Measured on this laptop: ~32 steps/s for 7 envs (~4.6 steps/s/env), so 30 min
+# x 7 envs is ~60k steps. One 20-env run gets ~165k steps for a single policy.
 #
 # Requirements: `uv sync --group train` first (venv + CUDA torch).
 
@@ -12,7 +16,7 @@ param(
     [int]$Minutes = 30,
     [int]$Envs = 7,
     [int]$MapsPerTier = 10,
-    [int]$TotalSteps = 100000000,
+    [int]$TotalSteps = 60000,
     [int]$Port = 8765,
     [string]$OutRoot = "training\runs"
 )

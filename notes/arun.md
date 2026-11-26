@@ -175,3 +175,30 @@ session, and complete the phase report before opening the phase PR to `dev`.
   validation.
 - Final numbers (score, size, latency): weights 3.19 MB LFS; repo far below 1 GB;
   p50 2.4 ms / p99 4.4 ms on CPU.
+
+## Reward & penalty rework (2026-11-27)
+
+- Audited the reward stack against `docs/EVALUATION.md` with two read-only agents and
+  measured real generated episodes. Current return was exit 7.5-36%, intrinsic 41-53%,
+  exploration 21-26%: the exit was not the largest term, and exploration/intrinsic
+  reset every episode on the same WAD.
+- Implemented on `arun`:
+  - `RewardConfig`: exit 20, time bonus 4, death -6, door 0.5/locked 3.0, exploration
+    0.04 per 96-unit map cell, step -0.003, no dead `damage_dealt`/`clip_step_reward`.
+  - `RewardShaper`: non-door ceiling rises pay 0; `door_lock` unavailable warns and
+    falls back to generic; health bonus clamped to one bar; exit latch; `moved` flag;
+    exploration persists across the 4 episodes on one WAD.
+  - `IntrinsicConfig`: 0.02 -> 0.005 linear anneal; PPO gates intrinsic on movement
+    so spinning cannot farm novelty.
+  - PPO: gamma 0.995, gae_lambda 0.98; per-episode component sums, exit/intrinsic
+    shares, moved fraction in `metrics.jsonl`.
+  - Curriculum: `max_steps` scaled to the run budget (2/3/5/20%), progression gets
+    20% of a 3M run instead of 8%; `best.pt` is stage-weighted.
+  - Actions: `SELECT_NEXT_WEAPON` replaced by `FORWARD_USE` in both model copies
+    (22 actions, same policy-head shape) so the exit switch and doors can be used
+    while walking into them.
+  - Eval: held-out 1M+ seeds by default; reports shaped return and exit share
+    alongside the raw env return.
+- Verified: `pytest training/tests -q` -> 90 passed; progression map reports
+  `door_lock > 0`; `validate.py` PASS (3 environment warnings, no code warnings).
+- Pending: GPU smoke (`reward_verify`), 5-minute baseline A/B, 30-minute run.

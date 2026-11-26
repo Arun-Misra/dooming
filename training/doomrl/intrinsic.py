@@ -26,7 +26,8 @@ class IntrinsicConfig:
     rnd_embed_dim: int = 128
     hidden_dim: int = 192
     num_actions: int = NUM_MACRO_ACTIONS
-    int_coef: float = 0.25
+    int_coef: float = 0.02
+    int_coef_final: float = 0.005
     ext_coef: float = 1.0
     rnd_weight: float = 0.5
     forward_weight: float = 0.5
@@ -180,6 +181,10 @@ class IntrinsicCuriosity(nn.Module):
             num_actions=cfg.num_actions,
         )
         self.rms = RunningMeanStd()
+
+    def set_int_coef(self, value: float) -> None:
+        """Set the current intrinsic coefficient (used by the linear anneal)."""
+        self.config.int_coef = max(0.0, float(value))
 
     @torch.no_grad()
     def compute_intrinsic_reward(
