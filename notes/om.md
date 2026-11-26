@@ -97,10 +97,20 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 4 — Release
 
 **Log**
--
+- Verified `om` is synced with `origin/dev` (`fb0e3b5`, containing all Phase 3 PRs: `#23 om`, `#25 krish`, `#27 arun`, `#29 yash`).
+- Audited all `training/` and `submission/` Python files (including Phase 3 additions `curriculum.py`, `intrinsic.py`, `evaluate.py`, `export.py`) for cross-platform safety (`os.fork`, `get_context("fork")`, `/proc/`, `sched_setaffinity`, `resource`, unconditional `.cuda()`): zero code hazards found.
+- Added `training/mapgen/README.md` documenting all modules, tier specifications, deterministic seed-split guarantees (`0..499` train vs `EVAL_SEED_BASE = 1_000_000`), exact frozen suite regeneration + SHA-256 verification commands, and cross-platform guarantees.
+- Added `test_frozen_suite_reproducibility` in `training/tests/test_mapgen.py` verifying sequential (`workers=1`) vs `spawn`-parallel (`workers=2`) frozen-suite generation produces byte-for-byte identical WAD SHA-256 checksums.
+- Generated and verified the full `phase3-v1` frozen suite (`500` train + `50` held-out eval maps) under gitignored `training/maps/frozen/`.
 
 **Phase report**
-- Done:
+- Done: Final frozen map suite verification, `training/mapgen/README.md` regeneration & usage documentation, `test_frozen_suite_reproducibility`, and full cross-platform compatibility audit across `training/` and `submission/`.
 - Verified by:
+  - Direct `training/tests/test_mapgen.py` suite (35/35 checks including `test_frozen_suite_reproducibility`) passed via `python3`.
+  - `python3 -m training.mapgen.batch --freeze-suite --out-dir training/maps/frozen --count 500 --seeds-per-tier 10 --workers 4` + `--verify` on both manifests: `{"ok": true, "errors": []}`.
+  - Cross-platform regex scan across `training/` and `submission/`: zero code hazards.
 - Blocked / risks:
+  - `env/` (`doom-env`) is absent from the GitHub checkout and `uv`/`pytest`/`vizdoom`/`docker` are not installed on this local Mac, so `validate.py --docker` and live `doom_env` tests must run on Arun's release host / Docker environment before `dev -> master`.
 - Final numbers (generation perf, suite size):
+  - **Suite size:** `550` WADs (`500` train + `50` held-out eval), `5.44 MB` (`5,705,098` bytes) on disk (gitignored; regenerable deterministically), max `15` sectors per map (limit `2,048`).
+  - **Generation perf:** `1.06s` total (`517 maps/s` across 4 `spawn` workers including SHA-256 manifest hashing).
