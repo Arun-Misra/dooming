@@ -114,6 +114,14 @@ session, and complete the phase report before opening the phase PR to `dev`.
   spatial-memory design, reward/curiosity/curriculum pipeline, per-tier evaluation,
   compliance and reproduction commands: `training/reports/project_brief.{html,pdf}`
   (2 pages, generated with Edge headless).
+- 2026-11-26 — CUDA-positive device handling: `submission/agent.py` now accepts
+  `auto | cpu | cuda | cuda:N`, validates the device with a 1-element allocation and
+  falls back to CPU instead of crashing on a CUDA-less host; `training/doomrl/evaluate.py`
+  gained `--device` (default `auto`) and passes it through to agent variants, and the
+  report records the device used. Training already resolved devices safely
+  (`resolve_device`), moved model + curiosity to the device and kept the rollout
+  buffer on CPU. Not executed locally (no CUDA on this machine) — verified by reading
+  call sites only.
 - Docker image build + `validate.py --docker` are running/pending on this machine;
   numbers go into the phase report when they complete.
 
