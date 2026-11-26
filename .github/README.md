@@ -58,7 +58,8 @@ treats that content as untrusted data and requires JSON output; the script
 validates, clips, and caps the returned bullets before rendering them.
 
 Optional: set a repository variable `GROQ_MODEL` to override the default
-`llama-3.3-70b-versatile`. If the secret is missing or the API call fails, the
+`openai/gpt-oss-20b` (a generally available model; `llama-3.3-70b-versatile` is
+enterprise-only and returns 403 on basic keys). If the secret is missing or the API call fails, the
 bot still runs and falls back to deterministic diff-derived bullets, with a
 short note in the issue explaining the fallback.
 
