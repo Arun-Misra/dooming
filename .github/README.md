@@ -1,8 +1,8 @@
 # PR intake automation
 
 `workflows/pr-intake.yml` runs on `pull_request_target` for `opened`, `reopened`,
-`synchronize`, `ready_for_review` and `edited` PR events (draft PRs and bot PRs
-are skipped). It never checks out or runs code from the PR head.
+`synchronize`, `ready_for_review`, `edited` and `closed` PR events (draft PRs and
+bot PRs are skipped). It never checks out or runs code from the PR head.
 
 For each PR it:
 
@@ -38,10 +38,15 @@ For each PR it:
    - the **full unified diff** in a collapsible section (if it exceeds GitHub's
      65,536-character body cap, it is split into synced issue comments instead).
 
-3. **Posts a comment on the PR** linking to that issue, so the link works in
-   both directions.
+3. **Posts a comment on the PR** linking to that issue and containing
+   `Closes #<issue>`, so the link works in both directions.
 
-4. **Assigns the issue to the PR author.** If the author is not a repository
+4. **Closes the issue when the PR is merged.** On the `closed` event, if
+   `merged` is true, the bot finds the matching intake issue, marks it
+   `completed`, and comments on the PR to confirm. Closing an unmerged PR does
+   nothing.
+
+5. **Assigns the issue to the PR author.** If the author is not a repository
    collaborator (common for first-time fork contributors), assignment fails
    gracefully and a note is added to the issue; the credit line still names them.
 
