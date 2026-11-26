@@ -16,7 +16,7 @@ class Theme:
     ceiling: str
     door: str = "BIGDOOR2"
     door_track: str = "DOORTRAK"
-    exit_wall: str = "GRAY1"
+    exit_wall: str = "SW1BRN1"
     exit_floor: str = "GATE3"
 
 

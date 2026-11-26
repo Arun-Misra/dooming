@@ -589,7 +589,11 @@ def run_ppo_training(
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
                 cur_stage_idx = curriculum.stage_idx if curriculum is not None else 0
-                cur_score = (cur_stage_idx, mean_ret)
+                exit_rate = float(curriculum.rolling_exit_rate) if curriculum is not None else 0.0
+                # Select on measured progress, not on how far the curriculum has walked:
+                # stage index rises on a timer and would otherwise pin `best.pt` to the
+                # latest (possibly worse) policy.
+                cur_score = (exit_rate, mean_ret)
                 if recent_returns and cur_score >= best_score:
                     best_score = cur_score
                     save_checkpoint(

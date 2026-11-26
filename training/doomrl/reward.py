@@ -165,7 +165,15 @@ class RewardShaper:
         if not newly_opened:
             return 0.0
         self._opened_ceiling_sectors.update(newly_opened)
-        return len(newly_opened) * self.config.door_reward
+
+        # DoomEnv exposes `door_lock` per sector (>0 = needs a key); pay the locked
+        # reward for those instead of the generic door reward.
+        locks = priv_state.get("door_lock")
+        reward = 0.0
+        for idx in newly_opened:
+            is_locked = locks is not None and idx < len(locks) and int(locks[idx]) > 0
+            reward += self.config.locked_door_reward if is_locked else self.config.door_reward
+        return reward
 
     def step(
         self,
@@ -209,10 +217,15 @@ class RewardShaper:
         kill_delta = self._delta_counter(priv_state, ("kills", "kill_count"), "_prev_kills")
         r_kill = kill_delta * cfg.kill_reward
 
-        dealt_delta = self._delta_counter(
-            priv_state, ("damage_dealt", "damagecount"), "_prev_damage_dealt"
-        )
-        r_dmg_dealt = dealt_delta * cfg.damage_dealt_scale
+        if priv_state and ("damage_dealt" in priv_state or "damagecount" in priv_state):
+            dealt_delta = self._delta_counter(
+                priv_state, ("damage_dealt", "damagecount"), "_prev_damage_dealt"
+            )
+            r_dmg_dealt = dealt_delta * cfg.damage_dealt_scale
+        else:
+            # The real DoomEnv exposes only damage_taken; SyntheticDoomEnv has the
+            # counters above. Do not read a key that never exists in training.
+            r_dmg_dealt = 0.0
 
         if priv_state and "damage_taken" in priv_state:
             taken_delta = self._delta_counter(priv_state, ("damage_taken",), "_prev_damage_taken")
@@ -498,6 +511,7 @@ class MultiMapDoomEnv:
         dry_run: bool = False,
         reward_config: RewardConfig | None = None,
         seed: int = 0,
+        map_switch_every: int = 4,
     ) -> None:
         if not wad_pool:
             raise ValueError("wad_pool must be non-empty")
@@ -509,6 +523,10 @@ class MultiMapDoomEnv:
         self._reward_config = reward_config or RewardConfig()
         self._max_steps = max(1, episode_ticks // 4)
         self._rng = np.random.default_rng(seed)
+        # Rebuilding a DoomGame + LevelGeometry on every episode is expensive; keep a
+        # map for a few episodes and rely on the pool across workers for diversity.
+        self._map_switch_every = max(1, int(map_switch_every))
+        self._episodes_on_map = 0
 
         self._current_wad: str | None = None
         self._inner: ShapedDoomEnv | None = None
@@ -533,6 +551,7 @@ class MultiMapDoomEnv:
         if not wad_pool:
             raise ValueError("wad_pool must be non-empty")
         self._wad_pool = list(wad_pool)
+        self._episodes_on_map = self._map_switch_every  # force a switch on next reset
         return len(self._wad_pool)
 
     def _build_base(self, wad_path: str) -> Any:
@@ -566,8 +585,18 @@ class MultiMapDoomEnv:
     def reset(self, seed: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
-        chosen = self._wad_pool[int(self._rng.integers(0, len(self._wad_pool)))]
-        self._ensure_env(chosen)
+        must_switch = (
+            self._inner is None
+            or self._episodes_on_map >= self._map_switch_every
+            or self._current_wad not in self._wad_pool
+        )
+        if must_switch:
+            chosen = self._wad_pool[int(self._rng.integers(0, len(self._wad_pool)))]
+            self._ensure_env(chosen)
+            self._episodes_on_map = 1
+        else:
+            chosen = self._current_wad
+            self._episodes_on_map += 1
         assert self._inner is not None
         obs, info = self._inner.reset(seed=seed)
         info["wad_path"] = chosen
