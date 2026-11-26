@@ -1,0 +1,48 @@
+name: PR intake (labels + linked issue)
+
+# Uses pull_request_target so the token has write access even for fork PRs.
+# We deliberately do NOT check out or execute anything from the PR head: the
+# script talks to the REST API with gh, and the checkout is the base branch.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-intake-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  intake:
+    name: Label PR and sync intake issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      ${{ github.event.pull_request.draft == false &&
+          github.event.pull_request.user.type != 'Bot' }}
+
+    steps:
+      - name: Checkout base branch (never PR head)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify tooling
+        run: |
+          gh --version
+          python3 --version
+
+      - name: Label PR, create/update linked issue, credit author
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # Add GROQ_API_KEY as a repository secret. If absent, the bot falls
+          # back to deterministic diff-based notes instead of failing.
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL || 'llama-3.3-70b-versatile' }}
+        run: python3 .github/scripts/pr_intake.py
