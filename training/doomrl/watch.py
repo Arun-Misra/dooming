@@ -145,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--speed", type=float, default=1.0, help="1.0 = real time")
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--no-open", action="store_true", help="do not open a browser")
+    parser.add_argument("--reload", type=float, default=0.0,
+                        help="seconds between weight-file checks; reload the policy when it changes")
     args = parser.parse_args(argv)
 
     if args.mode == "window":
@@ -173,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
         started = time.perf_counter()
         total_steps = 0
         episode = 0
+        weights_path = os.environ["DOOM_AGENT_WEIGHTS"]
+        last_mtime = os.path.getmtime(weights_path) if os.path.exists(weights_path) else 0.0
+        next_check = time.time() + args.reload if args.reload else float("inf")
         try:
             while args.episodes == 0 or episode < args.episodes:
                 obs, _ = env.reset(seed=args.seed + episode)
@@ -184,6 +189,22 @@ def main(argv: list[str] | None = None) -> int:
                     live.set_status(f"episode {episode} | starting | device={agent.device}")
 
                 while steps < args.max_steps:
+                    if args.reload and time.time() >= next_check:
+                        next_check = time.time() + args.reload
+                        try:
+                            mtime = os.path.getmtime(weights_path)
+                        except OSError:
+                            mtime = last_mtime
+                        if mtime > last_mtime:
+                            last_mtime = mtime
+                            try:
+                                agent = DoomAgent(env.observation_space, env.action_space, args.device)
+                                agent.reset()
+                                if args.mode == "web":
+                                    live.set_status(f"reloaded weights | episode {episode}")
+                            except Exception as exc:  # keep the stream alive on partial writes
+                                print(f"reload skipped: {type(exc).__name__}: {exc}")
+
                     if args.stochastic:
                         buttons, agent._state = agent.policy.act_obs(  # noqa: SLF001 - viewer only
                             obs, agent._state, norm_stats=agent.norm_stats, deterministic=False
