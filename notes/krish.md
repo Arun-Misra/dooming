@@ -32,13 +32,23 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 2 — Ego-grid memory & entity attention
 
 **Log**
--
+- Implemented `RaySplatGrid` (`31x31` x 6 channels: free_space, wall, door, locked_door, enemy, item) with precomputed radial grid indices for zero-loop vectorized splatting.
+- Implemented `ConvGRUCell` and `SpatialMemoryEncoder` (`31x31` grid -> stride-2 stem `16x16` -> `24ch` ConvGRU -> `96`-d spatial embedding) and introduced `RecurrentState(gru, spatial)` in `DoomActorCritic` with `done`-masked resets across both recurrent states in single-step `(B, ...)` and sequence `(T, B, ...)` modes.
+- Upgraded `EntityEncoder` to per-entity MLP + 4-head masked self-attention (`nn.MultiheadAttention`) using a learned `[CLS]` query token that is always unmasked so zero-visible-entity observations remain strictly NaN-free.
+- Added Phase 2 unit tests in `training/tests/test_models.py` (ray-splat directional geometry, entity attention masking invariance & empty safety, `RecurrentState` `done`-reset sequence parity, and single-thread CPU latency budget test).
 
 **Phase report**
-- Done:
+- Done: `training/doomrl/models.py` (`RaySplatGrid`, `ConvGRUCell`, `SpatialMemoryEncoder`, masked attention `EntityEncoder`, `RecurrentState`), `training/tests/test_models.py`, and `notes/krish.md`.
 - Verified by:
+  - `uv run --no-sync pytest training/tests -v` -> 40 passed in 9.11s (all `test_mapgen`, `test_models`, `test_training_phase1`).
+  - Single-thread CPU benchmark (`torch.set_num_threads(1)`, 200 steps):
+    - `use_depth=False`: 789,743 params (3.16 MB), mean 1.40 ms, p50 1.37 ms, p95 1.54 ms (vs 40 ms budget).
+    - `use_depth=True`: 861,583 params (3.45 MB), mean 1.78 ms, p50 1.74 ms, p95 1.97 ms (vs 40 ms budget).
+  - `PYTHONIOENCODING=utf-8 uv run --no-sync python validate.py` -> PASSED (2 Windows platform warnings).
 - Blocked / risks:
+  - `RecurrentState` is a `NamedTuple(gru, spatial)`; Yash's Phase 2 `ppo.py` rollout buffer should store/detach both `.gru` and `.spatial` (or treat `hidden` as a tuple of tensors).
 - Carried into phase 3:
+  - Add auxiliary forward dynamics, inverse action, and RND curiosity heads (`models.py`), export fixed normalization stats + weights, and implement `submission/model.py` with strict export parity.
 
 ---
 
