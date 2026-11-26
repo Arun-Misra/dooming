@@ -51,6 +51,7 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     target_kl: float | None = 0.03
     normalize_advantages: bool = True
+    amp: bool = True  # bf16 autocast, enabled only on CUDA + bf16-capable GPUs
 
 
 def compute_gae(
@@ -297,6 +298,12 @@ class RecurrentPPO:
         self.config = config or PPOConfig()
         self.device = torch.device(device)
         self.model.to(self.device)
+        self.amp = bool(
+            self.config.amp
+            and self.device.type == "cuda"
+            and torch.cuda.is_bf16_supported()
+        )
+        self.amp_dtype = torch.bfloat16
         self.optimizer = torch.optim.Adam(
             self.model.parameters(),
             lr=self.config.lr,
@@ -388,12 +395,16 @@ class RecurrentPPO:
         cur_ep_start = episode_start
 
         for _ in range(self.config.rollout_steps):
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast(
+                self.device.type, dtype=self.amp_dtype, enabled=self.amp
+            ):
                 logits, value, next_hidden = self.model(
                     cur_enc_obs,
                     hidden=cur_hidden,
                     done=cur_ep_start,
                 )
+                logits = logits.float()
+                value = value.float()
                 dist = Categorical(logits=logits)
                 action = dist.sample()
                 log_prob = dist.log_prob(action)
@@ -546,7 +557,10 @@ class RecurrentPPO:
                     if cfg.normalize_advantages and mb_adv.numel() > 1:
                         mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std(unbiased=False) + 1e-8)
 
-                    logits, new_val, _ = self.model(mb_obs, hidden=mb_h0, done=mb_done)
+                    with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp):
+                        logits, new_val, _ = self.model(mb_obs, hidden=mb_h0, done=mb_done)
+                    logits = logits.float()
+                    new_val = new_val.float()
                     dist = Categorical(logits=logits)
                     new_logp = dist.log_prob(mb_actions)
                     entropy = dist.entropy().mean()
@@ -591,9 +605,11 @@ class RecurrentPPO:
                         flat_act = mb_actions.reshape(c_len)
                         flat_done = buffer.dones_after[t0:t1, mb_envs].to(self.device).reshape(c_len)
 
-                        aux_loss, aux_metrics = self.curiosity.compute_losses(
-                            flat_t, flat_tp1, flat_act, flat_done
-                        )
+                        with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.amp):
+                            aux_loss, aux_metrics = self.curiosity.compute_losses(
+                                flat_t, flat_tp1, flat_act, flat_done
+                            )
+                        aux_loss = aux_loss.float()
                         self.curiosity_optimizer.zero_grad(set_to_none=True)
                         aux_loss.backward()
                         nn.utils.clip_grad_norm_(self.curiosity.parameters(), cfg.max_grad_norm)

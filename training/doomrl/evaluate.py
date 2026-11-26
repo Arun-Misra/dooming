@@ -83,6 +83,9 @@ class RandomAgent:
     def reset(self) -> None:
         pass
 
+    def reseed(self, seed: int) -> None:
+        self.rng = np.random.default_rng(seed)
+
     def act(self, observation) -> np.ndarray:
         return self.rng.integers(0, 2, size=self.action_space.shape, dtype=np.int8)
 
@@ -153,8 +156,12 @@ def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
     for map_spec in specs:
         env = make_env(map_spec.wad, map_spec.map_name, episode_ticks=map_spec.ticks)
         try:
+            # One agent per map: on CUDA this loads weights once instead of per seed.
+            agent = factory(env.observation_space, env.action_space, seeds[0] if seeds else 0)
             for seed in seeds:
-                agent = factory(env.observation_space, env.action_space, seed)
+                reseed = getattr(agent, "reseed", None)
+                if reseed is not None:
+                    reseed(seed)
                 metrics = run_episode(env, agent, seed)
                 results.append(EpisodeResult(
                     variant=variant,

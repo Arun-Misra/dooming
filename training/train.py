@@ -153,6 +153,10 @@ def resolve_device(requested: str = "auto") -> str:
     try:
         probe = torch.nn.GRU(4, 4).to("cuda")
         probe(torch.zeros(1, 1, 4, device="cuda"))
+        # GPU fast paths: fixed shapes every step, and TF32 is plenty for PPO.
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         return "cuda"
     except Exception as exc:
         if req == "cuda":

@@ -56,7 +56,12 @@ class DoomAgent:
         self.observation_space = observation_space
         self.action_space = action_space
         self.device = _resolve_device(device)
-        torch.set_num_threads(1)
+        if self.device.type == "cuda":
+            # Fixed observation shapes every step: let cuDNN pick the fast kernels.
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+        else:
+            torch.set_num_threads(1)
 
         weights = Path(os.environ.get("DOOM_AGENT_WEIGHTS", DEFAULT_WEIGHTS))
         model = _load_model_module()
