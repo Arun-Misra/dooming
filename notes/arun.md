@@ -114,6 +114,21 @@ session, and complete the phase report before opening the phase PR to `dev`.
   spatial-memory design, reward/curiosity/curriculum pipeline, per-tier evaluation,
   compliance and reproduction commands: `training/reports/project_brief.{html,pdf}`
   (2 pages, generated with Edge headless).
+- 2026-11-26 — CUDA-positive device handling: `submission/agent.py` now accepts
+  `auto | cpu | cuda | cuda:N`, validates the device with a 1-element allocation and
+  falls back to CPU instead of crashing on a CUDA-less host; `training/doomrl/evaluate.py`
+  gained `--device` (default `auto`) and passes it through to agent variants, and the
+  report records the device used. Training already resolved devices safely
+  (`resolve_device`), moved model + curiosity to the device and kept the rollout
+  buffer on CPU. Not executed locally (no CUDA on this machine) — verified by reading
+  call sites only.
+- 2026-11-26 — GPU-first training path: bf16 autocast around the PPO rollout and
+  update forwards (enabled only on CUDA with `torch.cuda.is_bf16_supported()`;
+  logits/values cast back to fp32 for the policy loss), cuDNN benchmark + TF32
+  enabled when CUDA is selected, and evaluation creates one agent per map instead of
+  reloading weights per seed. CPU behaviour is unchanged (`amp` is a no-op there).
+  **Not executed** — first run on the GPU machine should be a smoke test:
+  `uv run python -m training.train --dry-run --device cuda --total-steps 2048 --num-envs 2`.
 - Docker image build + `validate.py --docker` are running/pending on this machine;
   numbers go into the phase report when they complete.
 

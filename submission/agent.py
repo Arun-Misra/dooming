@@ -18,6 +18,21 @@ import torch
 SUBMISSION_DIR = Path(__file__).resolve().parent
 DEFAULT_WEIGHTS = SUBMISSION_DIR / "weights" / "policy.pt"
 
+
+def _resolve_device(requested: str) -> torch.device:
+    """Accept cuda / cuda:N / cpu / auto and never crash on a CUDA-less host."""
+    req = (requested or "auto").strip().lower()
+    if req == "auto":
+        req = "cuda" if torch.cuda.is_available() else "cpu"
+    if req.startswith("cuda") and not torch.cuda.is_available():
+        return torch.device("cpu")
+    try:
+        device = torch.device(req)
+        torch.zeros(1, device=device)  # validates the index and the runtime
+        return device
+    except Exception:
+        return torch.device("cpu")
+
 # Button-edge guard from docs/CONTRACT.md §3: pressing USE again while a door is
 # still moving reverses it, so after a press we keep the button released for a few
 # decisions. This is an actuator guard, not a decision rule.
@@ -40,8 +55,13 @@ class DoomAgent:
         """Called once. Loads the policy checkpoint and warms it up."""
         self.observation_space = observation_space
         self.action_space = action_space
-        self.device = torch.device(device)
-        torch.set_num_threads(1)
+        self.device = _resolve_device(device)
+        if self.device.type == "cuda":
+            # Fixed observation shapes every step: let cuDNN pick the fast kernels.
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+        else:
+            torch.set_num_threads(1)
 
         weights = Path(os.environ.get("DOOM_AGENT_WEIGHTS", DEFAULT_WEIGHTS))
         model = _load_model_module()
