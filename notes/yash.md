@@ -84,10 +84,21 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 4 — Release
 
 **Log**
--
+- 2026-11-26: Rebased `yash` onto `origin/dev` (`fb0e3b5`, containing all Phase 3 merges: Om #23, Krish #25, Arun #27, Yash #29).
+- Implemented Phase 4 release training & sweep tooling in `training/train.py`:
+  - Added `HYPERPARAM_PRESETS` (`balanced`, `high_explore`, `combat_focus`, `fast_smoke`) and `get_preset()` covering `PPOConfig`, `IntrinsicConfig`, `RewardConfig`, and `replay_mix`.
+  - Added SHA-256 frozen-suite integrity verification in `discover_tier_pools()` via Om's `training.mapgen.batch.verify_manifest()`.
+  - Added `run_config.json` hyperparameter provenance per run and curriculum stage-aware `(stage_idx, mean_return)` `best.pt` checkpoint selection so early `warmup` scores do not overwrite `gauntlet` checkpoints.
+  - Added `run_hyperparam_sweep()` + CLI `--preset` / `--sweep` producing ranked `sweep_summary.json` and `sweep_summary.md` reports with winning checkpoint selection.
+- Added `training/tests/test_phase4.py` verifying presets, frozen-manifest SHA-256 tamper detection, `run_hyperparam_sweep()`, and end-to-end `best.pt -> training.export.export_policy -> submission.agent.DoomAgent` parity.
+- Updated `training/README.md` with Phase 4 sweep and export commands.
 
-**Phase report**
-- Done:
+**Phase report** (at phase end)
+- Done: `training/train.py` (presets, sweep runner, stage-aware `best.pt`, `run_config.json`, frozen-manifest verification), `training/tests/test_phase4.py`, `training/README.md`.
 - Verified by:
+  - `python -m pytest training/tests -v` -> `72 passed, 5 skipped` in `29.10s` (the 5 skipped tests are gated on `doom_env`/`vizdoom`).
+  - `python training/train.py --dry-run --curriculum --curiosity --sweep balanced high_explore combat_focus --num-envs 4 --total-steps 2048 --episode-ticks 200 --stage-min-steps 256 --stage-exit-rate 0.5 --run-name phase4_sweep_smoke` -> exited `0`, all 3 presets promoted to `gauntlet`, winner `high_explore` (`mean_return=21.71`, `exits=128`, `79.6` SPS; `combat_focus` `21.08`; `balanced` `20.32`), wrote `sweep_summary.json` & `sweep_summary.md`.
 - Blocked / risks:
+  - Live multi-tier ViZDoom sweeps (`--map-dir training/maps/frozen/train`), frozen LFS weight export (`submission/weights/policy.pt`), and `validate.py --docker` must be run on Arun's / Linux trainer environment where `env/` (`doom_env`) and Docker daemon are available.
 - Final numbers (per-tier):
+  - Synthetic dry-run sweep (`phase4_sweep_smoke`, 2048 steps/preset): `high_explore` `21.71` (`gauntlet`, 128/128 exits) > `combat_focus` `21.08` > `balanced` `20.32`. Export parity (`best.pt -> TorchScript -> DoomAgent.act`) verified in `test_phase4.py`.
