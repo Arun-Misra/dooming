@@ -406,3 +406,88 @@ def test_submission_model_self_contained_and_exact_export_parity(tmp_path, use_d
 
         btn, _ = sub_policy.act_obs(raw, hidden=None, norm_stats=norm_stats, deterministic=True)
         assert btn.shape == (9,) and np.isin(btn, (0, 1)).all()
+
+
+@pytest.mark.parametrize("use_depth", [False, True])
+def test_architecture_freeze_and_state_dict_parity(use_depth: bool):
+    from submission.model import (
+        ARCHITECTURE_SPEC as SUB_SPEC,
+        MODEL_CONTRACT_VERSION as SUB_VER,
+        DoomPolicy,
+    )
+    from training.doomrl.models import ARCHITECTURE_SPEC, MODEL_CONTRACT_VERSION
+
+    assert MODEL_CONTRACT_VERSION == SUB_VER == "1.0.0"
+    assert ARCHITECTURE_SPEC == SUB_SPEC
+
+    train_sd = DoomActorCritic(use_depth=use_depth).state_dict()
+    sub_sd = DoomPolicy(use_depth=use_depth).state_dict()
+    assert list(train_sd.keys()) == list(sub_sd.keys())
+    for key in train_sd:
+        assert train_sd[key].shape == sub_sd[key].shape, f"shape mismatch for {key}"
+        assert train_sd[key].dtype == sub_sd[key].dtype, f"dtype mismatch for {key}"
+
+
+def test_three_way_export_parity_eager_submission_and_torchscript(tmp_path, monkeypatch):
+    """Verify training DoomActorCritic, submission.model.DoomPolicy, and TorchScript DoomAgent match."""
+    from submission.agent import DoomAgent
+    from submission.model import encode_obs as sub_encode_obs, load_policy
+    from training.doomrl.ppo import PPOConfig, save_checkpoint
+    from training.export import export_policy
+
+    torch.manual_seed(123)
+    eager = DoomActorCritic(use_depth=False).eval()
+    opt = torch.optim.SGD(eager.parameters(), lr=1e-3)
+    ckpt_path = save_checkpoint(
+        tmp_path / "best.pt",
+        model=eager,
+        optimizer=opt,
+        global_step=256,
+        update=4,
+        ppo_config=PPOConfig(),
+    )
+    export_dir = tmp_path / "weights"
+    export_policy(export_dir, checkpoint=ckpt_path)
+
+    sub_policy, norm_stats, _ = load_policy(ckpt_path, norm_stats_path=export_dir / "meta.json")
+    traced = torch.jit.load(str(export_dir / "policy.pt"), map_location="cpu").eval()
+    monkeypatch.setenv("DOOM_AGENT_WEIGHTS_DIR", str(export_dir))
+    agent = DoomAgent(None, None, "cpu")
+    agent.reset()
+
+    rng = np.random.default_rng(314)
+    h_eager = eager.init_hidden(1)
+    h_sub = sub_policy.init_hidden(1)
+    gru_ts, sp_ts = eager.init_hidden(1)
+
+    for step in range(8):
+        raw = _fake_obs(rng, all_masked=(step % 2 == 1))
+        enc_e = encode_obs(raw, include_depth=False)
+        enc_s = sub_encode_obs(raw, include_depth=False, norm_stats=norm_stats)
+
+        with torch.no_grad():
+            le, ve, h_eager = eager(enc_e, h_eager)
+            ls, vs, h_sub = sub_policy(enc_s, h_sub)
+            lt, vt, gru_ts, sp_ts = traced(
+                enc_e["rays"],
+                enc_e["vitals"],
+                enc_e["entity_features"],
+                enc_e["entity_type"],
+                enc_e["entity_mask"],
+                gru_ts,
+                sp_ts,
+            )
+
+        assert torch.allclose(le, ls, atol=1e-6)
+        assert torch.allclose(ve, vs, atol=1e-6)
+        assert torch.allclose(le, lt, atol=1e-6)
+        assert torch.allclose(ve, vt, atol=1e-6)
+        assert torch.allclose(h_eager.gru, h_sub.gru, atol=1e-6)
+        assert torch.allclose(h_eager.spatial, h_sub.spatial, atol=1e-6)
+        assert torch.allclose(h_eager.gru, gru_ts, atol=1e-6)
+        assert torch.allclose(h_eager.spatial, sp_ts, atol=1e-6)
+
+        agent_btn = agent.act(raw)
+        eager_btn = macro_to_buttons(int(le.argmax(dim=-1).item()))
+        if eager_btn[7] == 0:
+            np.testing.assert_array_equal(agent_btn, eager_btn)

@@ -77,10 +77,21 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 4 — Release
 
 **Log**
--
+- Rebased `krish` onto `origin/dev` (`223ff6d`), incorporating Arun's Phase 3 `training/export.py` / `submission/agent.py` `RecurrentState(gru, spatial)` adaptation and Yash's Phase 3 `intrinsic.py` / `curriculum.py`.
+- Froze model contract (`MODEL_CONTRACT_VERSION = "1.0.0"` and `ARCHITECTURE_SPEC`) across both `training/doomrl/models.py` and `submission/model.py` (`use_depth=False`, `hidden_dim=256`, `spatial_channels=24`, `spatial_grid=16`, `ego_grid_size=31`, `num_actions=22`, `OBS_NORM_STATS`).
+- Added Phase 4 freeze and 3-way export parity tests in `training/tests/test_models.py`:
+  - `test_architecture_freeze_and_state_dict_parity`: verifies identical `ARCHITECTURE_SPEC` and matching `state_dict` keys, shapes, and dtypes between `DoomActorCritic` and `submission.model.DoomPolicy` (`use_depth` False/True).
+  - `test_three_way_export_parity_eager_submission_and_torchscript`: verifies `0.0` / `<= 1e-6` output and recurrent-state parity across `DoomActorCritic` (eager), `submission.model.DoomPolicy` (self-contained), and `training/export.py` TorchScript `policy.pt` + `submission.agent.DoomAgent` over multi-step rollouts with empty & populated entity masks.
 
 **Phase report**
-- Done:
+- Done: Model architecture frozen (`v1.0.0`), `submission/model.py` parity locked, 3-way export parity tests added, full suite and validator verified.
 - Verified by:
+  - `uv run --no-sync pytest training/tests -q` -> **76 passed** in `28.76s` (`test_agent.py`, `test_mapgen.py`, `test_models.py`, `test_phase3.py`, `test_ppo.py`, `test_training_phase1.py` all green).
+  - `PYTHONIOENCODING=utf-8 uv run --no-sync python validate.py` -> **PASSED** (repo size `3.6 MB` of `1.0 GB`, init `2.0s`, 525 steps in `1.0s` of `21.0s` budget, step latency p50 `1.7 ms`, p99 `3.7 ms`, max `14 ms`).
 - Blocked / risks:
+  - Docker Desktop daemon is not running on this Windows host, so `validate.py --docker` needs to be run by Arun during final `dev -> master` release once Yash swaps in final trained weights.
 - Final numbers (params, latency, checkpoint size):
+  - Contract version: `1.0.0` (max abs diff across eager / `submission.model` / TorchScript: `0.0`)
+  - Parameters: `789,743` (`3.16 MB` fp32; `use_depth=True`: `861,583` / `3.45 MB`)
+  - 1-thread CPU latency: mean `1.49 ms`, p95 `1.74 ms` (vs `40 ms` budget)
+  - Exported TorchScript size (`submission/weights/policy.pt`): `3.26 MB` (repo total `3.6 MB` / `1.0 GB`)
