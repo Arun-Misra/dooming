@@ -43,7 +43,7 @@ BODY_LIMIT = 60_000  # GitHub issue bodies cap at 65,536 chars.
 COMMENT_LIMIT = 50_000
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
 GROQ_MAX_DIFF_CHARS = 80_000
 GROQ_SYSTEM_PROMPT = """You write clean, precise GitHub issue notes for a pull request.
 Return ONLY a JSON object with exactly two keys:
