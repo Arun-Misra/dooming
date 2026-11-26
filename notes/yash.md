@@ -18,6 +18,7 @@ session, and complete the phase report before opening the phase PR to `dev`.
   - `training/train.py`: added cross-platform CLI (`--map`, `--map-dir`, `--num-envs`, `--total-steps`, `--episode-ticks`, `--seed`, `--device`, `--run-dir`, `--render-buffers`, `--dummy-vec`, `--dry-run`), safe `resolve_device()`, and JSONL metrics logging into `training/runs/`.
   - `training/tests/test_training_phase1.py` & `training/README.md`: added unit/subprocess tests and documented Phase 1 CLI commands.
   - Note: `env/` (`doom_env`) is missing from the repo checkout (`validate.py` reports `doom_env is not installed`), so live ViZDoom runs are blocked until `env/` is restored.
+- 2026-11-26: Added repo automation on `pr_to_issue_context_automation`: `.github/workflows/pr-intake.yml` and `.github/scripts/pr_intake.py` (plus `.github/README.md`). Incoming PRs are auto-labelled from the folders their diff touches, mirrored into one idempotent linked issue containing concise change bullets, a patch note against the pre-PR base state, author credit and the full diff; the issue is assigned to the PR author when they are a collaborator. Verified with `python -m py_compile .github/scripts/pr_intake.py`, a YAML parse check, and `python .github/scripts/pr_intake.py --self-test` (all pass).
 
 **Phase report** (at phase end)
 - Done: `training/doomrl/reward.py`, `training/doomrl/vec.py`, `training/train.py`, `training/tests/test_training_phase1.py`, `training/README.md`.
