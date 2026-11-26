@@ -41,13 +41,30 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 2 — Submission wiring
 
 **Log**
--
+- 2026-11-26 — Added `training/export.py`: loads a training checkpoint (or `--init`),
+  traces `DoomActorCritic` into a tensor-in/tensor-out TorchScript archive and writes
+  `submission/weights/policy.pt` + `meta.json` (macro table, normalisation, hidden
+  size). Added `submission/agent.py` implementing the full contract against the
+  exported archive only: **no training imports**, so `submission/` stays
+  self-contained. GRU state is cleared in `reset()`; a 6-step USE cooldown prevents
+  re-pressing a moving door (edge-triggered per CONTRACT §3). Added
+  `training/tests/test_agent.py` (export → load → act, determinism after reset, USE
+  cooldown, metadata contract).
+  Verified: eager vs traced outputs identical (max abs diff 0.0); `pytest
+  training/tests/test_agent.py` 2 passed; `validate.py` **PASS** with the real agent
+  — init 2.0 s, p50 1.2 ms, p99 2.3 ms, 0.7 s of the 21 s per-map budget.
+  `submission/weights/policy.pt` is 2.71 MB (LFS), currently **random init** until
+  Yash's PPO checkpoint lands; re-running `python -m training.export --checkpoint
+  <ckpt>` replaces it with no agent changes.
 
 **Phase report**
-- Done:
-- Verified by:
-- Blocked / risks:
-- Carried into phase 3:
+- Done: export pipeline, TorchScript submission agent, contract tests, green validator.
+- Verified by: `pytest training/tests/test_agent.py -q` (2 passed), `validate.py`
+  (init 2.0 s, p50 1.2 ms, p99 2.3 ms), eager/traced parity 0.0.
+- Blocked / risks: weights are placeholders (`meta.json: trained=false`) until the
+  phase-2 PPO checkpoint exists; TorchScript is deprecated in torch 2.15 (works,
+  warned) — fine for the pinned evaluation image.
+- Carried into phase 3: swap in trained weights, per-tier scoring table, ablations.
 
 ---
 
