@@ -100,10 +100,29 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 4 — Release
 
 **Log**
--
+- 2026-11-26 — **Consolidated the inference path.** `submission/agent.py` now loads
+  Krish's `submission/model.py` (`load_policy` + `act_obs`) with the training
+  checkpoint format (`model_state_dict` / `model_config` / `obs_norm_stats`).
+  `training/export.py` writes that payload directly; the TorchScript archive and
+  `submission/weights/meta.json` are gone, so there is one model definition and no
+  duplicated architecture. Re-exported placeholder weights (3.19 MB, LFS).
+  `validate.py` PASS: p50 2.4 ms, p99 4.4 ms, 1.3 s of the 21 s budget.
+- 2026-11-26 — Release blocker found and fixed: there was no `.dockerignore`, so the
+  Docker build tried to send `.venv` (multi-GB CUDA wheels) as build context and
+  died with a truncated-file error. Added `.dockerignore`.
+- 2026-11-26 — Wrote the 2-page project brief with an architecture diagram,
+  spatial-memory design, reward/curiosity/curriculum pipeline, per-tier evaluation,
+  compliance and reproduction commands: `training/reports/project_brief.{html,pdf}`
+  (2 pages, generated with Edge headless).
+- Docker image build + `validate.py --docker` are running/pending on this machine;
+  numbers go into the phase report when they complete.
 
 **Phase report**
-- Done:
-- Verified by (`validate.py --docker`):
-- Blocked / risks:
-- Final numbers (score, size, latency):
+- Done: single inference path, `.dockerignore`, 2-page brief, 73 tests green,
+  `validate.py` PASS.
+- Verified by (`validate.py --docker`): pending — engine was not running at start.
+- Blocked / risks: final weights still pending a PPO checkpoint (export is one
+  command); `dev -> master` merge waits for the phase-4 checkpoint and green docker
+  validation.
+- Final numbers (score, size, latency): weights 3.19 MB LFS; repo far below 1 GB;
+  p50 2.4 ms / p99 4.4 ms on CPU.
