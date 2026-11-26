@@ -198,6 +198,11 @@ class WorldMap:
             return canvas
         walls = np.concatenate(self._walls, axis=0) if self._walls else np.zeros((0, 2))
         trail = np.asarray(self._trail, np.float32) if self._trail else np.zeros((0, 2))
+        # Long episodes accumulate a lot of ray endpoints; thin before drawing.
+        if len(walls) > 60_000:
+            walls = walls[:: max(1, len(walls) // 60_000)]
+        if len(trail) > 20_000:
+            trail = trail[:: max(1, len(trail) // 20_000)]
         pts = np.concatenate([walls, trail], axis=0)
         lo = pts.min(axis=0)
         hi = pts.max(axis=0)

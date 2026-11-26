@@ -276,12 +276,27 @@ def load_checkpoint(
 ) -> dict[str, Any]:
     """Load a checkpoint saved by ``save_checkpoint`` into model and optional components."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-    missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
-    if missing or unexpected:
-        print(
-            "warm-start: "
-            f"missing={sorted(missing)} unexpected={sorted(unexpected)}"
-        )
+    old_state = ckpt["model_state_dict"]
+    new_state = model.state_dict()
+    missing: list[str] = []
+    for key, value in old_state.items():
+        target = new_state.get(key)
+        if target is None:
+            missing.append(key)
+            continue
+        if target.shape == value.shape:
+            target.copy_(value)
+        elif key == "policy_head.weight" and value.shape[0] <= target.shape[0]:
+            target[: value.shape[0]].copy_(value)
+        elif key == "policy_head.bias" and value.shape[0] <= target.shape[0]:
+            target[: value.shape[0]].copy_(value)
+            # Extra actions (weapon switch) start unlikely, not randomly selected.
+            target[value.shape[0] :] = -2.0
+        else:
+            missing.append(key)
+    model.load_state_dict(new_state)
+    if missing:
+        print(f"warm-start: kept initialization for {sorted(missing)}")
     if optimizer is not None and "optimizer_state_dict" in ckpt:
         try:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
