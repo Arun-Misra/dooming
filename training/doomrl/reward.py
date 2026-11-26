@@ -6,9 +6,12 @@ and step info dicts. Never imported by ``submission/``.
 
 from __future__ import annotations
 
+import json
 import math
 import warnings
+from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -26,27 +29,31 @@ class RewardConfig:
     exit_reward: float = 20.0
     exit_health_bonus: float = 2.0
     exit_time_bonus: float = 4.0
-    death_penalty: float = -6.0
+    death_penalty: float = -8.0
     key_reward: float = 3.0
     door_reward: float = 0.5
     locked_door_reward: float = 3.0
-    kill_reward: float = 2.0
+    kill_reward: float = 2.5
     pickup_reward: float = 0.1
     survival_reward: float = 0.0  # no free survival; step penalty must punish camping
     use_reward: float = 0.05
     wall_use_reward: float = 0.01
     wall_use_cap: float = 0.5
-    weapon_close_reward: float = 0.05
-    weapon_close_penalty: float = -0.05
-    weapon_switch_reward: float = 0.1
-    weapon_switch_cap: float = 0.3
+    weapon_close_reward: float = 0.02
+    weapon_close_penalty: float = -0.02
+    weapon_switch_reward: float = 0.03
+    weapon_switch_cap: float = 0.1
     wasted_shot_penalty: float = -0.05
-    damage_taken_scale: float = -0.02
+    damage_taken_scale: float = -0.03
     exploration_reward: float = 0.06
     exploration_cell_size: float = 96.0
-    exploration_cap: float = 1.5
+    exploration_cap: float = 5.0
     step_penalty: float = -0.003
     door_ceiling_delta: float = 16.0
+    # Training-only potential shaping towards the next key / exit. The field is
+    # built from the generated layout and is never part of the agent observation.
+    exit_potential_scale: float = 0.0
+    exit_potential_gamma: float = 0.995
 
 
 def _extract_xy(priv_state: dict[str, Any] | None) -> tuple[float, float] | None:
@@ -77,6 +84,102 @@ def _first_present(mapping: dict[str, Any] | None, keys: tuple[str, ...]) -> flo
     return None
 
 
+@dataclass(slots=True)
+class _PotentialField:
+    """BFS distance-to-target field for one generated map (training only)."""
+
+    target: int  # -1 = exit, 0..5 = key index
+    dist: np.ndarray  # (H, W) float32, inf where unreachable
+    max_dist: float
+
+
+_KEY_INDEX = {
+    "blue": 0,
+    "yellow": 1,
+    "red": 2,
+    "blue_skull": 3,
+    "yellow_skull": 4,
+    "red_skull": 5,
+}
+
+
+def _bfs_distance(grid: np.ndarray, start: tuple[int, int]) -> np.ndarray:
+    """4-neighbour BFS over passable (>= 0) cells; walls are -1."""
+    h, w = grid.shape
+    dist = np.full((h, w), np.inf, dtype=np.float32)
+    r0, c0 = int(start[0]), int(start[1])
+    if not (0 <= r0 < h and 0 <= c0 < w) or int(grid[r0, c0]) < 0:
+        return dist
+    dist[r0, c0] = 0.0
+    q: deque[tuple[int, int]] = deque([(r0, c0)])
+    while q:
+        r, c = q.popleft()
+        nd = dist[r, c] + 1.0
+        for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < h and 0 <= nc < w and int(grid[nr, nc]) >= 0 and not np.isfinite(dist[nr, nc]):
+                dist[nr, nc] = nd
+                q.append((nr, nc))
+    return dist
+
+
+def _field_from_grid(grid: np.ndarray, cell: tuple[int, int], target: int) -> _PotentialField:
+    dist = _bfs_distance(grid, cell)
+    finite = dist[np.isfinite(dist)]
+    max_dist = float(finite.max()) if finite.size else 1.0
+    return _PotentialField(target=target, dist=dist, max_dist=max(1.0, max_dist))
+
+
+def build_potential_fields(wad_path: str) -> tuple[list[_PotentialField], int, int] | None:
+    """Build exit/key BFS fields for a generated training WAD.
+
+    The layout is reconstructed deterministically from the manifest's tier/seed;
+    this is training-only privileged data and is never passed to the agent.
+    """
+    path = Path(wad_path)
+    if not path.is_absolute():
+        path = path.resolve()
+    manifest_path = path.parent.parent / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    record = None
+    for rec in data.get("maps", []):
+        rec_path = Path(rec.get("wad_path", ""))
+        if not rec_path.is_absolute():
+            rec_path = manifest_path.parent / rec_path
+        if rec_path.resolve() == path:
+            record = rec
+            break
+    if record is None or "tier" not in record or "seed" not in record:
+        return None
+    try:
+        from training.mapgen import generate_layout
+
+        layout = generate_layout(str(record["tier"]), int(record["seed"]))
+    except Exception:
+        return None
+    grid = np.asarray(layout.grid)
+    h, _ = grid.shape
+    fields: list[_PotentialField] = []
+    er, ec, _ = layout.exit_edge
+    fields.append(_field_from_grid(grid, (er, ec), -1))
+    for thing in layout.things:
+        role = str(getattr(thing, "role", ""))
+        if not role.endswith("_key"):
+            continue
+        idx = _KEY_INDEX.get(role[:-4])
+        if idx is None:
+            continue
+        row = h - 1 - int(float(thing.y) // layout.cell_size)
+        col = int(float(thing.x) // layout.cell_size)
+        fields.append(_field_from_grid(grid, (row, col), idx))
+    return fields, int(layout.cell_size), int(h)
+
+
 class RewardShaper:
     """Computes dense, stateful episode rewards from observations and privileged state."""
 
@@ -102,6 +205,11 @@ class RewardShaper:
         self._init_sector_ceiling: np.ndarray | None = None
         self._opened_ceiling_sectors: set[int] = set()
         self._door_lock_warned = False
+        self._potential_fields: list[_PotentialField] | None = None
+        self._potential_cell_size = 96
+        self._potential_height = 0
+        self._prev_phi: float | None = None
+        self._potential_target: int | None = None
 
     def reset(
         self,
@@ -140,6 +248,51 @@ class RewardShaper:
         self._init_sector_ceiling = (
             np.asarray(ceilings, dtype=np.float32).copy() if ceilings is not None else None
         )
+        self._prev_phi, self._potential_target = self._potential_value(obs, priv_state)
+
+    def set_potential_fields(
+        self,
+        fields: list[_PotentialField] | None,
+        cell_size: int,
+        height: int,
+    ) -> None:
+        """Attach a training-only exit/key BFS potential to the next episodes."""
+        self._potential_fields = fields
+        self._potential_cell_size = max(1, int(cell_size))
+        self._potential_height = int(height)
+        self._prev_phi = None
+        self._potential_target = None
+
+    def _potential_value(
+        self,
+        obs: dict[str, Any],
+        priv_state: dict[str, Any] | None,
+    ) -> tuple[float | None, int | None]:
+        if not self._potential_fields or not priv_state:
+            return None, None
+        xy = _extract_xy(priv_state)
+        if xy is None:
+            return None, None
+        row = self._potential_height - 1 - int(xy[1] // self._potential_cell_size)
+        col = int(xy[0] // self._potential_cell_size)
+        keys = _extract_keys(obs)
+        exit_field = self._potential_fields[0]
+        chosen = exit_field
+        best = float("inf")
+        for field in self._potential_fields[1:]:
+            if field.target < 0 or (field.target < keys.size and keys[field.target]):
+                continue
+            if 0 <= row < field.dist.shape[0] and 0 <= col < field.dist.shape[1]:
+                d = float(field.dist[row, col])
+                if d < best:
+                    best = d
+                    chosen = field
+        if not (0 <= row < chosen.dist.shape[0] and 0 <= col < chosen.dist.shape[1]):
+            return 0.0, chosen.target
+        d = float(chosen.dist[row, col])
+        if not np.isfinite(d):
+            return 0.0, chosen.target
+        return max(0.0, 1.0 - d / chosen.max_dist), chosen.target
 
     def _to_cell(self, xy: tuple[float, float]) -> tuple[int, int]:
         cell = self.config.exploration_cell_size
@@ -249,6 +402,20 @@ class RewardShaper:
                 self._explore_episode += r_explore
         self._last_moved = moved
 
+        # 3b. Potential shaping towards the next key (or the exit once all keys
+        # are held). This is potential-based, so it does not change the optimal
+        # policy; it only supplies a dense training gradient. The field is never
+        # part of the observation and is absent at inference.
+        r_exit_potential = 0.0
+        phi, target = self._potential_value(obs, priv_state)
+        if phi is not None:
+            if self._prev_phi is not None and target is not None and target == self._potential_target:
+                r_exit_potential = self.config.exit_potential_scale * (
+                    self.config.exit_potential_gamma * phi - self._prev_phi
+                )
+            self._prev_phi = phi
+            self._potential_target = target
+
         # 4. Combat & survival
         kill_delta = self._delta_counter(priv_state, ("kills",), "_prev_kills")
         r_kill = kill_delta * cfg.kill_reward
@@ -288,28 +455,32 @@ class RewardShaper:
                 self._wall_use_episode += r_wall_use
 
             # Close-range weapon preference: 0 fist, 1 pistol, 2 shotgun, 3 chaingun.
+            # Vitals order: 2 selected_weapon, 3 selected_weapon_ammo, 4 ammo_bullets,
+            # 5 ammo_shells. Shotgun spends shells; chaingun spends bullets.
             vitals = np.asarray(obs["vitals"])
             weapon = int(vitals[2])
             selected_ammo = float(vitals[3])
-            shells = float(vitals[4])
+            bullets = float(vitals[4])
+            shells = float(vitals[5])
             close_enemy = bool(
                 ((hit_types == 4) & (np.asarray(obs["rays"]["distance"]) < 0.30)).any()
             )
             heavy = weapon in (2, 3)
+            heavy_loaded = (weapon == 2 and shells > 0) or (weapon == 3 and bullets > 0)
             if fired and close_enemy:
                 if heavy and selected_ammo > 0:
                     r_weapon += cfg.weapon_close_reward
-                elif weapon == 0 and (shells > 0 or selected_ammo > 0):
+                elif weapon == 0 and (shells > 0 or bullets > 0):
                     r_weapon += cfg.weapon_close_penalty
                 elif weapon == 1 and shells > 0:
                     r_weapon += cfg.weapon_close_penalty
             if buttons.size > 8 and bool(buttons[8]) and weapon != self._prev_weapon:
-                if heavy and (shells > 0 or selected_ammo > 0):
+                if heavy and heavy_loaded:
                     room = max(0.0, cfg.weapon_switch_cap - self._weapon_switch_episode)
                     bonus = min(cfg.weapon_switch_reward, room)
                     r_weapon += bonus
                     self._weapon_switch_episode += bonus
-                elif weapon == 0 and (shells > 0 or selected_ammo > 0):
+                elif weapon == 0 and (shells > 0 or bullets > 0):
                     r_weapon += cfg.weapon_close_penalty
             self._prev_weapon = weapon
 
@@ -355,6 +526,7 @@ class RewardShaper:
             + r_weapon
             + r_dmg_taken
             + r_time
+            + r_exit_potential
         )
 
         breakdown = {
@@ -372,6 +544,7 @@ class RewardShaper:
             "weapon": float(r_weapon),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
+            "exit_potential": float(r_exit_potential),
             "moved": 1.0 if moved else 0.0,
             "total": float(total),
         }
@@ -392,6 +565,14 @@ class ShapedDoomEnv:
         self.observation_space = env.observation_space
         self.action_space = env.action_space
         self.shaper = RewardShaper(reward_config, max_steps=max_steps)
+
+    def set_potential_from_wad(self, wad_path: str) -> None:
+        """Attach the generated-map exit/key BFS field (training only)."""
+        if self.shaper.config.exit_potential_scale <= 0.0:
+            return
+        built = build_potential_fields(wad_path)
+        if built is not None:
+            self.shaper.set_potential_fields(*built)
 
     def privileged_state(self) -> dict[str, Any]:
         return self._env.privileged_state()
@@ -596,7 +777,10 @@ def make_shaped_doom_env(
             episode_ticks=episode_ticks,
             render_buffers=render_buffers,
         )
-    return ShapedDoomEnv(base_env, reward_config=reward_config, max_steps=max_steps)
+    shaped = ShapedDoomEnv(base_env, reward_config=reward_config, max_steps=max_steps)
+    if not dry_run:
+        shaped.set_potential_from_wad(wad_path)
+    return shaped
 
 
 class MultiMapDoomEnv:
@@ -681,6 +865,8 @@ class MultiMapDoomEnv:
             self._inner.close()
         base = self._build_base(wad_path)
         self._inner = ShapedDoomEnv(base, reward_config=self._reward_config, max_steps=self._max_steps)
+        if not self._dry_run:
+            self._inner.set_potential_from_wad(wad_path)
         self._current_wad = wad_path
 
     def privileged_state(self) -> dict[str, Any]:
