@@ -98,7 +98,7 @@ def variant_factory(spec: str):
         def factory(obs_space, act_space, seed):
             import os
 
-            os.environ["DOOM_AGENT_WEIGHTS_DIR"] = weights_dir
+            os.environ["DOOM_AGENT_WEIGHTS"] = str(Path(weights_dir) / "policy.pt")
             from submission.agent import DoomAgent
 
             return DoomAgent(obs_space, act_space, "cpu")
