@@ -55,13 +55,22 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 3 — Curiosity & export parity
 
 **Log**
--
+- Extended `training/doomrl/obs.py`: added `RND_FEATURE_DIM = 465`, `flatten_rnd_features()`, and `export_norm_stats()` / `load_norm_stats()` JSON helpers sharing `OBS_NORM_STATS`.
+- Extended `training/doomrl/models.py`:
+  - Added `DoomActorCritic.encode_with_latent(obs, hidden, done)` returning `(logits, value, next_hidden, z_fused)` while keeping `forward()` unchanged for `ppo.py`.
+  - Added `RunningMeanStd` (buffer-backed Welford running stats), `RNDModule` (frozen target + trainable predictor over normalized `(rays, vitals)`), `ForwardDynamicsHead` (predicts `z_{t+1}` from `(z_t, a_t)`), `InverseDynamicsHead` (predicts `a_t` from `(z_t, z_{t+1})`), and bundled `CuriosityModule` with `done`-masked dynamics losses and `intrinsic_reward`.
+- Implemented `submission/model.py`: self-contained inference copy (`DoomPolicy`, `encode_obs`, `OBS_NORM_STATS`, `MACRO_ACTIONS`, `RecurrentState`, `load_policy`) importing only stdlib, `numpy`, and `torch`, matching `DoomActorCritic` `state_dict` keys and outputs bit-for-bit (`max diff <= 1e-6`).
+- Added Phase 3 tests in `training/tests/test_models.py`: `encode_with_latent` parity, `RNDModule` target freeze & predictor training, `CuriosityModule` `done`-masking & gradients, `OBS_NORM_STATS` JSON roundtrip, AST self-containment check on `submission/model.py`, and exact checkpoint export/load parity (`use_depth` False/True).
 
 **Phase report**
-- Done:
+- Done: `training/doomrl/obs.py`, `training/doomrl/models.py`, `submission/model.py`, `training/tests/test_models.py`, `notes/krish.md`.
 - Verified by:
+  - `uv run --no-sync pytest training/tests/test_models.py training/tests/test_ppo.py training/tests/test_mapgen.py training/tests/test_training_phase1.py -v` -> 64 passed in 22.99s.
+  - `PYTHONIOENCODING=utf-8 uv run --no-sync python validate.py` -> PASSED (with expected Windows warnings + untracked `submission/model.py` notice prior to commit).
 - Blocked / risks:
+  - Note for **Arun**: `training/tests/test_agent.py` currently fails on `dev` because `training/export.py` and `submission/agent.py` still pass a single `torch.Tensor` hidden state `(1, 1, 256)` to `DoomActorCritic.forward()` instead of `RecurrentState(gru, spatial)` (or loading `submission.model.load_policy` directly). Needs an update in Arun's owned files.
 - Carried into phase 4:
+  - Final model freeze, end-to-end verification with Yash's trained checkpoint and Arun's updated `submission/agent.py` / `export.py` + `validate.py --docker` parity.
 
 ---
 

@@ -14,9 +14,10 @@ from typing import NamedTuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributions import Categorical
 
-from .obs import NUM_ENTITY_TYPES, NUM_RAY_HIT_TYPES, NUM_RAYS, VITALS_DIM
+from .obs import NUM_ENTITY_TYPES, NUM_RAY_HIT_TYPES, NUM_RAYS, RND_FEATURE_DIM, VITALS_DIM, flatten_rnd_features
 
 # Button order from env/doom_env/spaces.py:
 # [0:MOVE_FORWARD, 1:MOVE_BACKWARD, 2:MOVE_LEFT, 3:MOVE_RIGHT,
@@ -365,20 +366,13 @@ class DoomActorCritic(nn.Module):
         static_feat = torch.cat(parts, dim=-1)
         return ray_feat, stem_feat, static_feat, ent_feat
 
-    def forward(
+    def encode_with_latent(
         self,
         obs: dict[str, torch.Tensor],
         hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
         done: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState]:
-        """Forward pass for single-step (B, ...) or sequence (T, B, ...) observations.
-
-        Args:
-            obs: dict of tensors from `obs.encode_obs`, with shape (B, ...) or (T, B, ...).
-            hidden: `RecurrentState(gru, spatial)` or None (defaults to zeros).
-            done: optional bool/float episode-reset mask of shape (B,) or (T, B).
-                  When True at step t, both recurrent states entering step t are zeroed.
-        """
+    ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState, torch.Tensor]:
+        """Forward pass returning (logits, value, next_hidden, fused_latent)."""
         is_seq = obs["vitals"].ndim == 3
         if not is_seq:
             b = obs["vitals"].shape[0]
@@ -399,10 +393,10 @@ class DoomActorCritic(nn.Module):
             if self.depth_encoder is not None:
                 parts.append(self.depth_encoder(obs["depth"]))
 
-            z = self.fusion(torch.cat(parts, dim=-1)).unsqueeze(0)  # (1, B, D)
-            gru_out, next_gru = self.gru(z, h_gru)
+            z_fused = self.fusion(torch.cat(parts, dim=-1))
+            gru_out, next_gru = self.gru(z_fused.unsqueeze(0), h_gru)
             h = gru_out.squeeze(0)
-            return self.policy_head(h), self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial)
+            return self.policy_head(h), self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial), z_fused
 
         t_len, b = obs["vitals"].shape[:2]
         if hidden is None:
@@ -459,7 +453,25 @@ class DoomActorCritic(nn.Module):
             self.policy_head(gru_out),
             self.value_head(gru_out).squeeze(-1),
             RecurrentState(next_gru, h_sp),
+            z_seq,
         )
+
+    def forward(
+        self,
+        obs: dict[str, torch.Tensor],
+        hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
+        done: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState]:
+        """Forward pass for single-step (B, ...) or sequence (T, B, ...) observations.
+
+        Args:
+            obs: dict of tensors from `obs.encode_obs`, with shape (B, ...) or (T, B, ...).
+            hidden: `RecurrentState(gru, spatial)` or None (defaults to zeros).
+            done: optional bool/float episode-reset mask of shape (B,) or (T, B).
+                  When True at step t, both recurrent states entering step t are zeroed.
+        """
+        logits, value, next_hidden, _ = self.encode_with_latent(obs, hidden=hidden, done=done)
+        return logits, value, next_hidden
 
     @torch.no_grad()
     def act(
@@ -476,3 +488,189 @@ class DoomActorCritic(nn.Module):
         log_prob = dist.log_prob(action_idx)
         buttons = macro_to_buttons(action_idx.cpu().numpy())
         return action_idx, buttons, log_prob, value, next_hidden
+
+
+class RunningMeanStd(nn.Module):
+    """Welford/parallel running mean and variance stored as module buffers."""
+
+    def __init__(self, shape: tuple[int, ...], eps: float = 1e-4):
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(shape, dtype=torch.float32))
+        self.register_buffer("var", torch.ones(shape, dtype=torch.float32))
+        self.register_buffer("count", torch.tensor(eps, dtype=torch.float32))
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor) -> None:
+        flat = x.reshape(-1, *self.mean.shape).to(torch.float32)
+        if flat.shape[0] == 0:
+            return
+        batch_mean = flat.mean(dim=0)
+        batch_var = flat.var(dim=0, unbiased=False)
+        batch_count = float(flat.shape[0])
+
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + delta.pow(2) * self.count * batch_count / tot_count
+        self.mean.copy_(new_mean)
+        self.var.copy_(m2 / tot_count)
+        self.count.copy_(tot_count)
+
+    def normalize(self, x: torch.Tensor, clip: float = 5.0) -> torch.Tensor:
+        return torch.clamp((x - self.mean) / torch.sqrt(self.var + 1e-8), -clip, clip)
+
+
+class RNDModule(nn.Module):
+    """Random Network Distillation over stationary (rays, vitals) observations."""
+
+    def __init__(self, in_dim: int = RND_FEATURE_DIM, out_dim: int = 128):
+        super().__init__()
+        self.obs_rms = RunningMeanStd((in_dim,))
+        self.target = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.LeakyReLU(0.2),
+            nn.Linear(256, out_dim),
+        )
+        self.predictor = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, out_dim),
+        )
+        self.apply(lambda m: _init_linear(m, gain=math.sqrt(2.0)))
+        for p in self.target.parameters():
+            p.requires_grad_(False)
+
+    def forward(
+        self,
+        obs: dict[str, torch.Tensor],
+        *,
+        update_stats: bool = True,
+    ) -> torch.Tensor:
+        """Compute per-sample RND prediction error with shape matching obs leading dims."""
+        x = flatten_rnd_features(obs)
+        if update_stats and self.training:
+            self.obs_rms.update(x)
+        x_norm = self.obs_rms.normalize(x)
+        with torch.no_grad():
+            tgt = self.target(x_norm)
+        pred = self.predictor(x_norm)
+        return 0.5 * (pred - tgt).pow(2).mean(dim=-1)
+
+
+class ForwardDynamicsHead(nn.Module):
+    """Predicts next fused latent z_{t+1} from (z_t, macro_action_t)."""
+
+    def __init__(self, feat_dim: int = 256, num_actions: int = NUM_MACRO_ACTIONS):
+        super().__init__()
+        self.num_actions = num_actions
+        self.net = nn.Sequential(
+            nn.Linear(feat_dim + num_actions, 256),
+            nn.ReLU(),
+            nn.Linear(256, feat_dim),
+        )
+        self.apply(lambda m: _init_linear(m, gain=math.sqrt(2.0)))
+
+    def forward(self, z_t: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:
+        a_onehot = F.one_hot(actions.long(), num_classes=self.num_actions).to(z_t.dtype)
+        return self.net(torch.cat([z_t, a_onehot], dim=-1))
+
+    def loss(
+        self,
+        z_t: torch.Tensor,
+        actions: torch.Tensor,
+        z_next: torch.Tensor,
+        done: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pred = self.forward(z_t, actions)
+        err = 0.5 * (pred - z_next.detach()).pow(2).mean(dim=-1)
+        if done is not None:
+            valid = (~done.bool()).to(err.dtype)
+            err = err * valid
+            mean_loss = err.sum() / valid.sum().clamp(min=1.0)
+        else:
+            mean_loss = err.mean()
+        return err, mean_loss
+
+
+class InverseDynamicsHead(nn.Module):
+    """Predicts macro_action_t logits from (z_t, z_{t+1}) transition pair."""
+
+    def __init__(self, feat_dim: int = 256, num_actions: int = NUM_MACRO_ACTIONS):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(feat_dim * 2, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_actions),
+        )
+        self.apply(lambda m: _init_linear(m, gain=math.sqrt(2.0)))
+
+    def forward(self, z_t: torch.Tensor, z_next: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([z_t, z_next], dim=-1))
+
+    def loss(
+        self,
+        z_t: torch.Tensor,
+        z_next: torch.Tensor,
+        actions: torch.Tensor,
+        done: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        logits = self.forward(z_t, z_next)
+        ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), actions.reshape(-1).long(), reduction="none")
+        ce = ce.view_as(actions)
+        if done is not None:
+            valid = (~done.bool()).to(ce.dtype)
+            return (ce * valid).sum() / valid.sum().clamp(min=1.0)
+        return ce.mean()
+
+
+class CuriosityModule(nn.Module):
+    """Bundled auxiliary & curiosity module: RND + Forward + Inverse dynamics."""
+
+    def __init__(
+        self,
+        *,
+        feat_dim: int = 256,
+        num_actions: int = NUM_MACRO_ACTIONS,
+        rnd_in_dim: int = RND_FEATURE_DIM,
+        rnd_out_dim: int = 128,
+        rnd_weight: float = 1.0,
+        forward_weight: float = 0.2,
+        inverse_weight: float = 0.2,
+    ):
+        super().__init__()
+        self.rnd = RNDModule(rnd_in_dim, rnd_out_dim)
+        self.forward_head = ForwardDynamicsHead(feat_dim, num_actions)
+        self.inverse_head = InverseDynamicsHead(feat_dim, num_actions)
+        self.rnd_weight = rnd_weight
+        self.forward_weight = forward_weight
+        self.inverse_weight = inverse_weight
+
+    def forward(
+        self,
+        obs_t: dict[str, torch.Tensor],
+        actions: torch.Tensor,
+        z_t: torch.Tensor,
+        z_next: torch.Tensor,
+        done: torch.Tensor | None = None,
+        *,
+        update_stats: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """Compute RND error, forward/inverse dynamics losses, and raw intrinsic reward."""
+        rnd_err = self.rnd(obs_t, update_stats=update_stats)
+        rnd_loss = rnd_err.mean()
+        fwd_err, fwd_loss = self.forward_head.loss(z_t, actions, z_next, done=done)
+        inv_loss = self.inverse_head.loss(z_t, z_next, actions, done=done)
+        total = self.rnd_weight * rnd_loss + self.forward_weight * fwd_loss + self.inverse_weight * inv_loss
+        return {
+            "rnd_error": rnd_err.detach(),
+            "forward_error": fwd_err.detach(),
+            "intrinsic_reward": (rnd_err + self.forward_weight * fwd_err).detach(),
+            "rnd_loss": rnd_loss,
+            "forward_loss": fwd_loss,
+            "inverse_loss": inv_loss,
+            "total_loss": total,
+        }
