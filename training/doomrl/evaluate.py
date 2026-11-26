@@ -124,7 +124,7 @@ def parse_variant(text: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------- episodes
-def run_episode(env, agent, seed: int, *, stochastic: bool = False) -> dict:
+def run_episode(env, agent, seed: int, *, stochastic: bool = False, temperature: float = 1.0) -> dict:
     obs, _ = env.reset(seed=seed)
     agent.reset()
     visited: set[tuple[int, int]] = set()
@@ -134,7 +134,7 @@ def run_episode(env, agent, seed: int, *, stochastic: bool = False) -> dict:
     while True:
         if stochastic:
             try:
-                action = agent.act(obs, stochastic=True)
+                action = agent.act(obs, stochastic=True, temperature=temperature)
             except TypeError:
                 action = agent.act(obs)
         else:
@@ -173,7 +173,8 @@ def run_episode(env, agent, seed: int, *, stochastic: bool = False) -> dict:
 
 
 def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
-             device: str = "cpu", *, stochastic: bool = False) -> list[EpisodeResult]:
+             device: str = "cpu", *, stochastic: bool = False,
+             temperature: float = 1.0) -> list[EpisodeResult]:
     factory = variant_factory(spec, device)
     results: list[EpisodeResult] = []
     for map_spec in specs:
@@ -190,7 +191,9 @@ def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
                 reseed = getattr(agent, "reseed", None)
                 if reseed is not None:
                     reseed(seed)
-                metrics = run_episode(env, agent, seed, stochastic=stochastic)
+                metrics = run_episode(
+                    env, agent, seed, stochastic=stochastic, temperature=temperature
+                )
                 results.append(EpisodeResult(
                     variant=variant,
                     tier=map_spec.tier,
@@ -297,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", help="write the markdown report here")
     parser.add_argument("--stochastic", action="store_true",
                         help="sample agent actions instead of argmax")
+    parser.add_argument("--temperature", type=float, default=1.0,
+                        help="sampling temperature when --stochastic is set")
     parser.add_argument("--device", default="auto",
                         help="agent compute device: auto | cpu | cuda | cuda:N")
     args = parser.parse_args(argv)
@@ -317,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.seeds,
                 device=args.device,
                 stochastic=args.stochastic,
+                temperature=args.temperature,
             )
         )
 

@@ -78,7 +78,13 @@ class DoomAgent:
         self._prev_buttons = np.zeros(9, dtype=np.float32)
         self._use_cooldown = 0
 
-    def act(self, observation: dict, *, stochastic: bool = False) -> np.ndarray:
+    def act(
+        self,
+        observation: dict,
+        *,
+        stochastic: bool = True,
+        temperature: float = 0.7,
+    ) -> np.ndarray:
         """Return a MultiBinary(9) action derived from the trained policy."""
         buttons, self._state = self.policy.act_obs(
             observation,
@@ -86,6 +92,7 @@ class DoomAgent:
             norm_stats=self.norm_stats,
             deterministic=not stochastic,
             prev_buttons=self._prev_buttons,
+            temperature=temperature,
         )
         action = np.asarray(buttons, dtype=np.int8).copy()
         if self._use_cooldown > 0:

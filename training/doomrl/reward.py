@@ -39,10 +39,10 @@ class RewardConfig:
     use_reward: float = 0.05
     wall_use_reward: float = 0.01
     wall_use_cap: float = 0.5
-    weapon_close_reward: float = 0.02
-    weapon_close_penalty: float = -0.02
-    weapon_switch_reward: float = 0.03
-    weapon_switch_cap: float = 0.1
+    weapon_close_reward: float = 0.05
+    weapon_close_penalty: float = -0.2
+    weapon_switch_reward: float = 0.1
+    weapon_switch_cap: float = 0.3
     wasted_shot_penalty: float = -0.05
     damage_taken_scale: float = -0.03
     exploration_reward: float = 0.06
