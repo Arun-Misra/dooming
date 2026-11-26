@@ -314,3 +314,15 @@ session, and complete the phase report before opening the phase PR to `dev`.
   student is local; BC overfits. Highest-value next fixes: per-tier heads with
   a learned tier gate, global/self-built map channel, subgoal auxiliaries,
   expert-takeover DAgger. Arnold 2017 RGB CNN warm-start is being validated.
+- Scale test: generated 2,000 fresh maps (500/tier), collected 102,677 successful
+  combat transitions, trained an all-new MLP head (CE 0.434). Held-out combat:
+  0/4 exits, 33 cells. More map diversity alone did not break the local/global
+  aliasing.
+- Arnold 2017 validation (subagent): claims 1-7 verified with caveats; claim 8
+  partly wrong (game features are auxiliary outputs, not policy inputs). RGB is
+  allowed at inference; conv branch is 39K params and latency-safe, but it is
+  not drop-in (aspect/channel/adapter/zero-gate), adapter training is ~0.5 day,
+  and the repo has no LICENSE -> shipping weights is legally ambiguous.
+  Do not replace the 23-action policy or import manual-control rules.
+- 4,200-tick held-out checks for tiers 2-4 are running; this matters because
+  2,100 ticks may be shorter than the gauntlet cap.
