@@ -199,6 +199,16 @@ session, and complete the phase report before opening the phase PR to `dev`.
     while walking into them.
   - Eval: held-out 1M+ seeds by default; reports shaped return and exit share
     alongside the raw env return.
-- Verified: `pytest training/tests -q` -> 90 passed; progression map reports
-  `door_lock > 0`; `validate.py` PASS (3 environment warnings, no code warnings).
-- Pending: GPU smoke (`reward_verify`), 5-minute baseline A/B, 30-minute run.
+- Verified: `pytest training/tests -q` -> 92 passed; progression map reports
+  `door_lock > 0`; `validate.py` PASS (environment warnings only).
+- Throughput measured on this laptop: ~35 steps/s at 7 envs (~4.6 steps/s/env).
+  A 150k baseline would take ~70 minutes, so it was stopped; 30 minutes is
+  ~60k steps at 7 envs. Launched one 20-env run (~160k steps) instead of three
+  7-env runs.
+- Spawn fix: every worker re-imported `training.train` (torch at module level),
+  which exhausted the Windows paging file at 20 workers. Torch and the heavy
+  training modules are now imported only in the parent (`__name__ !=
+  "__mp_main__"`); a 20-worker dry run passes.
+- Curriculum caps are scaled fractions of the run budget (2/3/5/20%); the fixed
+  floors were removed because they kept a 160k run out of gauntlet.
+- Pending: 30-minute `run_balanced_30m_v2`; export/eval after it stops.
