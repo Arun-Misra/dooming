@@ -274,3 +274,13 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Curriculum scaling run `run_curriculum_scale_ft`: checkpoint copied without
   `curriculum_state_dict`, `--start-stage 0`, 40 envs, 500 maps; warmup ->
   combat -> exploration -> progression -> gauntlet. 250k steps, lr 3e-5.
+## Final submission (2026-11-27)
+- Selected `run_balanced_maps500/checkpoints/best.pt` (383,488) exported to
+  `submission/weights/policy.pt`; inference is stochastic temperature 0.7.
+- Held-out 8 episodes (2 maps/tier, 2,100 ticks): 64 cells, 1.9 kills, 48 damage,
+  0 exits; deterministic 33 cells, temp 1.0 48 cells/110 damage. Warmup held-out:
+  25% exits (1/4), 41 cells, 4 damage.
+- `validate.py` PASS: init 4.4 s, p50 5.0 ms, p99 7.8 ms, max 8 ms, GPU 171 MB.
+- Full tests: 96 passed. Pushed `arun` -> `dc70d2b`.
+- Large-map exits remain the gap; curriculum/potential/warp/frozen-head runs
+  either degraded or did not beat this checkpoint on held-out maps.
