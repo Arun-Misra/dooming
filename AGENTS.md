@@ -15,7 +15,7 @@ simplest possible change, surgical edits, verifiable goals.
 | **Yash** | `yash` | `training/doomrl/ppo.py`, `reward.py`, `intrinsic.py`, `curriculum.py`, `vec.py`; `training/train.py`; `training/README.md` |
 | **Om** (macOS) | `om` | `training/mapgen/**`; `training/tests/test_mapgen.py`; platform compatibility of training entry points |
 | **Krish** | `krish` | `training/doomrl/obs.py`, `models.py`; `submission/model.py`; `training/tests/test_models.py` |
-| **Arun** | `arun` | `training/doomrl/evaluate.py`; `training/export.py`; `submission/agent.py`; `training/tests/test_agent.py`; release of `main` |
+| **Arun** | `arun` | `training/doomrl/evaluate.py`; `training/export.py`; `submission/agent.py`; `training/tests/test_agent.py`; release of `master` |
 
 **Shared, PR-only files** — nobody edits directly on their branch:
 `.agent`, `AGENTS.md`, `CONTEXT.md`, `.gitignore`, `.gitattributes`,
@@ -52,12 +52,12 @@ git add -A && git commit -m "<area>: <what changed>"
 git push origin <your-branch>            # end of session, at minimum daily
 ```
 
-- Branch model: `main` = what gets submitted, `dev` = integration, four feature
-  branches. **Never commit to `main` or `dev` directly.** Merge only via PR
+- Branch model: `master` = what gets submitted, `dev` = integration, four feature
+  branches. **Never commit to `master` or `dev` directly.** Merge only via PR
   `your-branch -> dev`, and `dev -> main` only when `validate.py` is green.
 - Rebase your branch on `dev` before every PR: `git fetch && git rebase origin/dev`.
 - Small, frequent commits beat one big commit. Push before you stop working.
-- Never force-push a branch someone else may have pulled. Never rewrite `dev`/`main`.
+- Never force-push a branch someone else may have pulled. Never rewrite `dev`/`master`.
 - Do not commit generated artifacts: `training/maps/`, `training/runs/`,
   `training/data/`, `__pycache__`, `.venv`. Weights only via Git LFS (`*.pt`).
 
