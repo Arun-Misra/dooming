@@ -68,6 +68,7 @@ if (Test-Path $watchCkpt) {
         "--reload", "5",
         "--episodes", "0",
         "--speed", "1",
+        "--stochastic",
         "--port", $Port
     ) -PassThru -RedirectStandardOutput (Join-Path $OutRoot "watch.out") `
        -RedirectStandardError (Join-Path $OutRoot "watch.err")
