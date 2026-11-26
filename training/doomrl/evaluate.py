@@ -124,7 +124,7 @@ def parse_variant(text: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------- episodes
-def run_episode(env, agent, seed: int) -> dict:
+def run_episode(env, agent, seed: int, *, stochastic: bool = False) -> dict:
     obs, _ = env.reset(seed=seed)
     agent.reset()
     visited: set[tuple[int, int]] = set()
@@ -132,7 +132,14 @@ def run_episode(env, agent, seed: int) -> dict:
     exit_component, total_component = 0.0, 0.0
 
     while True:
-        obs, reward, terminated, truncated, info = env.step(agent.act(obs))
+        if stochastic:
+            try:
+                action = agent.act(obs, stochastic=True)
+            except TypeError:
+                action = agent.act(obs)
+        else:
+            action = agent.act(obs)
+        obs, reward, terminated, truncated, info = env.step(action)
         raw_total += float(info.get("raw_reward", reward))
         shaped_total += float(reward)
         breakdown = info.get("reward_breakdown") or {}
@@ -146,7 +153,11 @@ def run_episode(env, agent, seed: int) -> dict:
             break
 
     outcome = "exit" if state["exit_reached"] else ("died" if state["dead"] else "tick cap")
-    exit_share = exit_component / abs(total_component) if abs(total_component) > 1e-6 else 0.0
+    exit_share = (
+        min(1.0, exit_component / abs(total_component))
+        if abs(total_component) > 1e-6
+        else 0.0
+    )
     return {
         "outcome": outcome,
         "steps": steps,
@@ -162,7 +173,7 @@ def run_episode(env, agent, seed: int) -> dict:
 
 
 def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
-             device: str = "cpu") -> list[EpisodeResult]:
+             device: str = "cpu", *, stochastic: bool = False) -> list[EpisodeResult]:
     factory = variant_factory(spec, device)
     results: list[EpisodeResult] = []
     for map_spec in specs:
@@ -179,7 +190,7 @@ def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
                 reseed = getattr(agent, "reseed", None)
                 if reseed is not None:
                     reseed(seed)
-                metrics = run_episode(env, agent, seed)
+                metrics = run_episode(env, agent, seed, stochastic=stochastic)
                 results.append(EpisodeResult(
                     variant=variant,
                     tier=map_spec.tier,
@@ -284,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
                         metavar="NAME=SPEC", help="repeatable; SPEC is random or agent:WEIGHTS_DIR")
     parser.add_argument("--json", help="write per-episode results here")
     parser.add_argument("--report", help="write the markdown report here")
+    parser.add_argument("--stochastic", action="store_true",
+                        help="sample agent actions instead of argmax")
     parser.add_argument("--device", default="auto",
                         help="agent compute device: auto | cpu | cuda | cuda:N")
     args = parser.parse_args(argv)
@@ -296,7 +309,16 @@ def main(argv: list[str] | None = None) -> int:
     variants = [parse_variant(text) for text in (args.variant or ["random"])]
     results: list[EpisodeResult] = []
     for name, spec in variants:
-        results.extend(evaluate(name, spec, specs, args.seeds, device=args.device))
+        results.extend(
+            evaluate(
+                name,
+                spec,
+                specs,
+                args.seeds,
+                device=args.device,
+                stochastic=args.stochastic,
+            )
+        )
 
     report = build_report(results, args)
     print(report)

@@ -32,8 +32,10 @@ class RewardConfig:
     locked_door_reward: float = 3.0
     kill_reward: float = 2.0
     pickup_reward: float = 0.1
-    survival_reward: float = 0.005
+    survival_reward: float = 0.0  # no free survival; step penalty must punish camping
     use_reward: float = 0.05
+    wall_use_reward: float = 0.01
+    wall_use_cap: float = 0.5
     wasted_shot_penalty: float = -0.05
     damage_taken_scale: float = -0.02
     exploration_reward: float = 0.06
@@ -88,6 +90,7 @@ class RewardShaper:
         self._prev_items = 0.0
         self._prev_damage_taken = 0.0
         self._explore_episode = 0.0
+        self._wall_use_episode = 0.0
         self._prev_xy: tuple[float, float] | None = None
         self._last_moved = True
         self._init_sector_ceiling: np.ndarray | None = None
@@ -113,6 +116,7 @@ class RewardShaper:
         if not keep_exploration:
             self._visited_cells.clear()
         self._opened_ceiling_sectors.clear()
+        self._wall_use_episode = 0.0
         self._last_moved = True
 
         self._prev_xy = _extract_xy(priv_state)
@@ -253,9 +257,10 @@ class RewardShaper:
         r_dmg_taken = taken_delta * cfg.damage_taken_scale
         r_survival = 0.0 if dead else cfg.survival_reward
 
-        # Wasted ammo / door use: shape the USE and ATTACK edges from rays.
+        # Wasted ammo / USE edges: shape ATTACK, doors, and exit-wall presses.
         r_attack = 0.0
         r_use = 0.0
+        r_wall_use = 0.0
         if action is not None:
             buttons = np.asarray(action).reshape(-1)
             hit_types = np.asarray(obs["rays"]["hit_type"])
@@ -266,6 +271,12 @@ class RewardShaper:
             used = buttons.size > 7 and bool(buttons[7])
             if used and bool((hit_types == 2).any()):
                 r_use = cfg.use_reward
+            if used and bool((hit_types == 1).any()):
+                # Exit is a USE switch on a wall; pay a capped exploration bonus
+                # so the policy learns to press USE at walls (training only).
+                room = max(0.0, cfg.wall_use_cap - self._wall_use_episode)
+                r_wall_use = min(cfg.wall_use_reward, room)
+                self._wall_use_episode += r_wall_use
 
         # 5. Terminal outcomes (exit & death), each paid at most once.
         r_exit = 0.0
@@ -305,6 +316,7 @@ class RewardShaper:
             + r_survival
             + r_attack
             + r_use
+            + r_wall_use
             + r_dmg_taken
             + r_time
         )
@@ -320,6 +332,7 @@ class RewardShaper:
             "survival": float(r_survival),
             "attack": float(r_attack),
             "use": float(r_use),
+            "wall_use": float(r_wall_use),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
             "moved": 1.0 if moved else 0.0,
