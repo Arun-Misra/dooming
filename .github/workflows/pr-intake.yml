@@ -5,7 +5,7 @@ name: PR intake (labels + linked issue)
 # script talks to the REST API with gh, and the checkout is the base branch.
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+    types: [opened, reopened, synchronize, ready_for_review, edited, closed]
 
 permissions:
   contents: read

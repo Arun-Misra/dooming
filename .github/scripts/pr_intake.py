@@ -556,6 +556,30 @@ def sync_comments(repo: str, target: int, marker: str, bodies: list[str]) -> Non
         api(f"repos/{repo}/issues/comments/{stale['id']}", "DELETE")
 
 
+def handle_merged_pr(repo: str, number: int) -> None:
+    """Close the intake issue when its source PR is merged."""
+    issue_number = find_issue(repo, number)
+    if not issue_number:
+        print(f"PR #{number} merged, but no intake issue was found; nothing to close.")
+        return
+    api(
+        f"repos/{repo}/issues/{issue_number}",
+        "PATCH",
+        {"state": "closed", "state_reason": "completed"},
+    )
+    sync_comments(
+        repo,
+        number,
+        "<!-- pr-intake:closed-issue:",
+        [
+            "<!-- pr-intake:closed-issue:{} --> "
+            "PR merged; the linked intake issue #{} was closed automatically."
+            .format(issue_number, issue_number)
+        ],
+    )
+    print(f"PR #{number} merged; closed intake issue #{issue_number}.")
+
+
 def self_test() -> None:
     sample_diff = """diff --git a/training/doomrl/reward.py b/training/doomrl/reward.py
 index 111..222 100644
@@ -634,6 +658,15 @@ def main() -> None:
 
     number = os.environ["PR_NUMBER"]
     repo = os.environ["GITHUB_REPOSITORY"]
+
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if event_path:
+        with open(event_path, encoding="utf-8") as handle:
+            event = json.load(handle)
+        if event.get("action") == "closed":
+            if event.get("pull_request", {}).get("merged"):
+                handle_merged_pr(repo, int(number))
+            return
 
     pr_data = api_json(f"repos/{repo}/pulls/{number}")
 
@@ -755,7 +788,8 @@ def main() -> None:
     issue_url = f"https://github.com/{repo}/issues/{issue_number}"
     pr_link_body = (
         f"PR intake issue opened: [#{issue_number} - {clip(issue_title, 80)}]({issue_url}). "
-        "It contains the change context, patch note, credits, and the full patch diff.\n"
+        "It contains the change context, patch note, credits, and the full patch diff.\n\n"
+        f"Closes #{issue_number}.\n\n"
         f"<!-- pr-intake:issue-link:{issue_number} -->"
     )
     sync_comments(repo, int(number), "<!-- pr-intake:issue-link:", [pr_link_body])
