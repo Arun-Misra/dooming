@@ -23,6 +23,9 @@ session, and complete the phase report before opening the phase PR to `dev`.
   Baseline on `two_rooms` (seeds 0-2): 0% exit, 0.00 return, 525 steps, 25 cells
   visited, 0 kills. Verified `validate.py` PASS and `pytest training/tests` green.
   Suite can take generated tiers via `--maps` once mapgen lands on `dev`.
+- 2026-11-26 — Interface parity proven: the harness ran a full episode with the
+  real `submission.agent.DoomAgent` (not just its own `RandomAgent`), 525 steps,
+  outcome `tick cap`, clean `EpisodeResult`. No harness changes needed.
 
 **Phase report** (at phase end)
 - Done: eval harness + random baseline table on the official test map.
