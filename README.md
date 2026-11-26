@@ -86,3 +86,4 @@ One NVIDIA **RTX 3090 (24 GB)** shared between evaluation workers. Each agent ge
 - Change anything you want **during training**. Evaluation uses the **vanilla engine**, the
   official wrapper and **unseen maps**.
 - Create the repo during the hackathon. Libraries are fine; the core architecture and training must be yours.
+
