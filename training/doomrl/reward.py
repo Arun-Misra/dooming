@@ -36,6 +36,10 @@ class RewardConfig:
     use_reward: float = 0.05
     wall_use_reward: float = 0.01
     wall_use_cap: float = 0.5
+    weapon_close_reward: float = 0.05
+    weapon_close_penalty: float = -0.05
+    weapon_switch_reward: float = 0.1
+    weapon_switch_cap: float = 0.3
     wasted_shot_penalty: float = -0.05
     damage_taken_scale: float = -0.02
     exploration_reward: float = 0.06
@@ -91,6 +95,8 @@ class RewardShaper:
         self._prev_damage_taken = 0.0
         self._explore_episode = 0.0
         self._wall_use_episode = 0.0
+        self._weapon_switch_episode = 0.0
+        self._prev_weapon: int | None = None
         self._prev_xy: tuple[float, float] | None = None
         self._last_moved = True
         self._init_sector_ceiling: np.ndarray | None = None
@@ -124,6 +130,8 @@ class RewardShaper:
             self._visited_cells.add(self._to_cell(self._prev_xy))
 
         self._prev_keys = _extract_keys(obs)
+        self._prev_weapon = int(np.asarray(obs["vitals"])[2])
+        self._weapon_switch_episode = 0.0
         self._prev_health = _extract_health(obs, priv_state)
         self._prev_kills = _first_present(priv_state, ("kills",)) or 0.0
         self._prev_damage_taken = _first_present(priv_state, ("damage_taken",)) or 0.0
@@ -261,6 +269,7 @@ class RewardShaper:
         r_attack = 0.0
         r_use = 0.0
         r_wall_use = 0.0
+        r_weapon = 0.0
         if action is not None:
             buttons = np.asarray(action).reshape(-1)
             hit_types = np.asarray(obs["rays"]["hit_type"])
@@ -277,6 +286,32 @@ class RewardShaper:
                 room = max(0.0, cfg.wall_use_cap - self._wall_use_episode)
                 r_wall_use = min(cfg.wall_use_reward, room)
                 self._wall_use_episode += r_wall_use
+
+            # Close-range weapon preference: 0 fist, 1 pistol, 2 shotgun, 3 chaingun.
+            vitals = np.asarray(obs["vitals"])
+            weapon = int(vitals[2])
+            selected_ammo = float(vitals[3])
+            shells = float(vitals[4])
+            close_enemy = bool(
+                ((hit_types == 4) & (np.asarray(obs["rays"]["distance"]) < 0.30)).any()
+            )
+            heavy = weapon in (2, 3)
+            if fired and close_enemy:
+                if heavy and selected_ammo > 0:
+                    r_weapon += cfg.weapon_close_reward
+                elif weapon == 0 and (shells > 0 or selected_ammo > 0):
+                    r_weapon += cfg.weapon_close_penalty
+                elif weapon == 1 and shells > 0:
+                    r_weapon += cfg.weapon_close_penalty
+            if buttons.size > 8 and bool(buttons[8]) and weapon != self._prev_weapon:
+                if heavy and (shells > 0 or selected_ammo > 0):
+                    room = max(0.0, cfg.weapon_switch_cap - self._weapon_switch_episode)
+                    bonus = min(cfg.weapon_switch_reward, room)
+                    r_weapon += bonus
+                    self._weapon_switch_episode += bonus
+                elif weapon == 0 and (shells > 0 or selected_ammo > 0):
+                    r_weapon += cfg.weapon_close_penalty
+            self._prev_weapon = weapon
 
         # 5. Terminal outcomes (exit & death), each paid at most once.
         r_exit = 0.0
@@ -317,6 +352,7 @@ class RewardShaper:
             + r_attack
             + r_use
             + r_wall_use
+            + r_weapon
             + r_dmg_taken
             + r_time
         )
@@ -333,6 +369,7 @@ class RewardShaper:
             "attack": float(r_attack),
             "use": float(r_use),
             "wall_use": float(r_wall_use),
+            "weapon": float(r_weapon),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
             "moved": 1.0 if moved else 0.0,
