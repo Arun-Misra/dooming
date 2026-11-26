@@ -264,6 +264,27 @@ def save_checkpoint(
     return target
 
 
+def _partial_load(module: nn.Module, state: dict[str, torch.Tensor]) -> list[str]:
+    """Copy matching tensors, padding larger dimensions with the module's init."""
+    current = module.state_dict()
+    missing: list[str] = []
+    for key, value in state.items():
+        target = current.get(key)
+        if target is None:
+            missing.append(key)
+            continue
+        if target.shape == value.shape:
+            target.copy_(value)
+            continue
+        if all(a >= b for a, b in zip(target.shape, value.shape, strict=True)):
+            slices = tuple(slice(0, b) for b in value.shape)
+            target[slices].copy_(value[slices])
+        else:
+            missing.append(key)
+    module.load_state_dict(current)
+    return missing
+
+
 def load_checkpoint(
     path: str | Path,
     model: DoomActorCritic,
@@ -279,6 +300,7 @@ def load_checkpoint(
     old_state = ckpt["model_state_dict"]
     new_state = model.state_dict()
     missing: list[str] = []
+    warm = "warp_gate" not in old_state
     for key, value in old_state.items():
         target = new_state.get(key)
         if target is None:
@@ -288,30 +310,40 @@ def load_checkpoint(
             target.copy_(value)
         elif key == "policy_head.weight" and value.shape[0] <= target.shape[0]:
             target[: value.shape[0]].copy_(value)
+            warm = True
         elif key == "policy_head.bias" and value.shape[0] <= target.shape[0]:
             target[: value.shape[0]].copy_(value)
             # Extra actions (weapon switch) start unlikely, not randomly selected.
             target[value.shape[0] :] = -2.0
+            warm = True
         else:
             missing.append(key)
+            warm = True
     model.load_state_dict(new_state)
     if missing:
         print(f"warm-start: kept initialization for {sorted(missing)}")
     if optimizer is not None and "optimizer_state_dict" in ckpt:
-        try:
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        except (ValueError, KeyError) as exc:
-            # A warm start can add parameters (e.g. the spatial-warp gate).
-            print(f"optimizer state skipped: {type(exc).__name__}: {exc}")
+        if warm:
+            print("optimizer state skipped: action/warp shapes changed")
+        else:
+            try:
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            except (ValueError, KeyError) as exc:
+                print(f"optimizer state skipped: {type(exc).__name__}: {exc}")
     if curiosity is not None and "curiosity_state_dict" in ckpt:
-        curiosity.load_state_dict(ckpt["curiosity_state_dict"])
+        curiosity_missing = _partial_load(curiosity, ckpt["curiosity_state_dict"])
+        if curiosity_missing:
+            print(f"curiosity warm-start kept init for {sorted(curiosity_missing)}")
         if "curiosity_extra" in ckpt:
             curiosity.load_extra_state_dict(ckpt["curiosity_extra"])
     if curiosity_optimizer is not None and "curiosity_optimizer_state_dict" in ckpt:
-        try:
-            curiosity_optimizer.load_state_dict(ckpt["curiosity_optimizer_state_dict"])
-        except (ValueError, KeyError) as exc:
-            print(f"curiosity optimizer state skipped: {type(exc).__name__}: {exc}")
+        if warm:
+            print("curiosity optimizer state skipped: action/warp shapes changed")
+        else:
+            try:
+                curiosity_optimizer.load_state_dict(ckpt["curiosity_optimizer_state_dict"])
+            except (ValueError, KeyError) as exc:
+                print(f"curiosity optimizer state skipped: {type(exc).__name__}: {exc}")
     if curriculum is not None and "curriculum_state_dict" in ckpt:
         curriculum.load_state_dict(ckpt["curriculum_state_dict"])
     return ckpt
