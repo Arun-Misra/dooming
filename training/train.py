@@ -1,4 +1,4 @@
-"""Training CLI entry point for DOOM RL (Phase 1 rollout + Phase 2 recurrent PPO).
+"""Training CLI entry point for DOOM RL (Phase 1 rollout -> Phase 2 PPO -> Phase 3 curriculum/curiosity).
 
 Cross-platform (Windows/macOS/Linux): uses ``pathlib``, ``spawn`` subprocess
 workers, and runtime device detection (no unconditional CUDA).
@@ -11,6 +11,7 @@ import json
 import math
 import sys
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -23,15 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from training.doomrl.curriculum import STAGES, CurriculumConfig, CurriculumManager, StageGate
+from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity
 from training.doomrl.models import DoomActorCritic
 from training.doomrl.ppo import PPOConfig, RecurrentPPO, RolloutBuffer, load_checkpoint, save_checkpoint
 from training.doomrl.reward import (
+    MultiMapDoomEnv,
     RewardConfig,
     ShapedDoomEnv,
     SyntheticDoomEnv,
     make_shaped_doom_env,
 )
 from training.doomrl.vec import make_vec_env
+from training.mapgen.batch import generate_batch
 from training.mapgen.layout import TIERS, generate_layout
 from training.mapgen.wad import write_wad
 
@@ -41,11 +46,13 @@ DEFAULT_RUN_DIR = REPO_ROOT / "training" / "runs"
 DEFAULT_MAP_OUT_DIR = REPO_ROOT / "training" / "maps"
 
 __all__ = [
+    "MultiMapDoomEnv",
     "ShapedDoomEnv",
     "SyntheticDoomEnv",
     "TrainConfig",
     "build_parser",
     "discover_maps",
+    "discover_tier_pools",
     "generate_training_maps",
     "main",
     "resolve_device",
@@ -56,7 +63,7 @@ __all__ = [
 
 @dataclass(slots=True)
 class TrainConfig:
-    """Configuration for rollout plumbing and Phase 2 recurrent PPO training."""
+    """Configuration for rollout plumbing, recurrent PPO, curriculum, and curiosity."""
 
     mode: str = "ppo"
     map_path: Path = DEFAULT_MAP
@@ -64,6 +71,7 @@ class TrainConfig:
     map_dir: Path | None = None
     tiers: tuple[str, ...] = ()
     num_maps: int = 16
+    maps_per_tier: int = 20
     num_envs: int = 8
     total_steps: int = 50_000
     episode_ticks: int = 2100
@@ -78,6 +86,10 @@ class TrainConfig:
     log_interval: int = 256
     save_interval: int = 10
     resume: Path | None = None
+    curriculum: bool = False
+    replay_mix: float = 0.25
+    start_stage: int = 0
+    curiosity: bool = False
 
 
 def resolve_device(requested: str = "auto") -> str:
@@ -95,17 +107,12 @@ def resolve_device(requested: str = "auto") -> str:
         return "cpu"
 
     try:
-        # Probe a small GRU on CUDA so incompatible GPU architectures (e.g. sm_120 on cu126)
-        # fall back cleanly to CPU when --device auto is selected.
         probe = torch.nn.GRU(4, 4).to("cuda")
-        x = torch.zeros(1, 1, 4, device="cuda")
-        probe(x)
+        probe(torch.zeros(1, 1, 4, device="cuda"))
         return "cuda"
     except Exception as exc:
         if req == "cuda":
             raise RuntimeError(f"CUDA requested via --device cuda, but CUDA probe failed: {exc}") from exc
-        import warnings
-
         warnings.warn(f"CUDA unusable ({exc}); falling back to CPU.", RuntimeWarning, stacklevel=2)
         return "cpu"
 
@@ -150,6 +157,57 @@ def generate_training_maps(
     return paths
 
 
+def discover_tier_pools(
+    config: TrainConfig,
+    run_name: str,
+) -> dict[str, list[str]]:
+    """Load or generate per-tier WAD pools for all 5 curriculum stages."""
+    if config.dry_run:
+        return {
+            tier: [f"synthetic://{tier}/{i:03d}.wad" for i in range(max(2, config.maps_per_tier))]
+            for tier in STAGES
+        }
+
+    if config.map_dir is not None:
+        resolved = config.map_dir if config.map_dir.is_absolute() else (REPO_ROOT / config.map_dir)
+        manifest = resolved / "manifest.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            pools: dict[str, list[str]] = {t: [] for t in STAGES}
+            for rec in data.get("maps", []):
+                tier = rec.get("tier")
+                wad_p = Path(rec["wad_path"])
+                if not wad_p.is_absolute():
+                    wad_p = REPO_ROOT / wad_p
+                if tier in pools and wad_p.is_file():
+                    pools[tier].append(str(wad_p))
+            if all(pools.values()):
+                return pools
+
+        pools = {}
+        for tier in STAGES:
+            tier_dir = resolved / tier
+            wads = sorted(tier_dir.glob("*.wad")) if tier_dir.is_dir() else []
+            if wads:
+                pools[tier] = [str(w) for w in wads]
+        if len(pools) == len(STAGES):
+            return pools
+
+    out_dir = DEFAULT_MAP_OUT_DIR / f"{run_name}_curriculum"
+    records = generate_batch(
+        out_dir,
+        count=config.maps_per_tier * len(STAGES),
+        tiers=STAGES,
+        seed_start=config.seed * 10_000,
+        split="train",
+        map_name=config.map_name,
+    )
+    pools = {tier: [] for tier in STAGES}
+    for rec in records:
+        pools[rec.tier].append(str(Path(rec.wad_path).resolve()))
+    return pools
+
+
 def _resolve_maps(config: TrainConfig, run_name: str) -> list[Path]:
     if config.dry_run:
         return [config.map_path]
@@ -168,8 +226,28 @@ def _make_env_fns(
     config: TrainConfig,
     maps: list[Path],
     reward_cfg: RewardConfig,
+    *,
+    tier_pools: dict[str, list[str]] | None = None,
+    curriculum: CurriculumManager | None = None,
 ) -> list[partial]:
     render_buffers = config.render_buffers or config.use_depth
+    if tier_pools is not None and curriculum is not None:
+        env_tiers = curriculum.assign_env_tiers(config.num_envs)
+        return [
+            partial(
+                make_shaped_doom_env,
+                wad_path=tier_pools[tier][0],
+                map_name=config.map_name,
+                episode_ticks=config.episode_ticks,
+                render_buffers=render_buffers,
+                dry_run=config.dry_run,
+                reward_config=reward_cfg,
+                wad_pool=tier_pools[tier],
+                seed=config.seed + i,
+            )
+            for i, tier in enumerate(env_tiers)
+        ]
+
     return [
         partial(
             make_shaped_doom_env,
@@ -179,6 +257,7 @@ def _make_env_fns(
             render_buffers=render_buffers,
             dry_run=config.dry_run,
             reward_config=reward_cfg,
+            seed=config.seed + i,
         )
         for i in range(config.num_envs)
     ]
@@ -266,13 +345,29 @@ def run_ppo_training(
     config: TrainConfig,
     ppo_config: PPOConfig | None = None,
     reward_config: RewardConfig | None = None,
+    *,
+    intrinsic_config: IntrinsicConfig | None = None,
+    curriculum_config: CurriculumConfig | None = None,
 ) -> dict[str, Any]:
-    """Train ``DoomActorCritic`` with recurrent PPO + GAE and save checkpoints."""
+    """Train ``DoomActorCritic`` with recurrent PPO, optional curiosity, and curriculum."""
     device = resolve_device(config.device)
     ppo_cfg = ppo_config or PPOConfig()
     reward_cfg = reward_config or RewardConfig()
     run_name = config.run_name or time.strftime("ppo_%Y%m%d_%H%M%S")
-    maps = _resolve_maps(config, run_name)
+
+    curriculum: CurriculumManager | None = None
+    tier_pools: dict[str, list[str]] | None = None
+    if config.curriculum:
+        curr_cfg = curriculum_config or CurriculumConfig(replay_mix_prob=config.replay_mix)
+        curriculum = CurriculumManager(curr_cfg, start_stage=config.start_stage)
+        tier_pools = discover_tier_pools(config, run_name)
+        maps: list[Path] = []
+    else:
+        maps = _resolve_maps(config, run_name)
+
+    curiosity: IntrinsicCuriosity | None = None
+    if config.curiosity or intrinsic_config is not None:
+        curiosity = IntrinsicCuriosity(intrinsic_config or IntrinsicConfig())
 
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
@@ -286,12 +381,20 @@ def run_ppo_training(
     metrics_path = out_dir / "metrics.jsonl"
 
     model = DoomActorCritic(use_depth=config.use_depth)
-    trainer = RecurrentPPO(model, ppo_cfg, device=device)
+    trainer = RecurrentPPO(model, ppo_cfg, device=device, curiosity=curiosity)
 
     start_step = 0
     start_update = 0
     if config.resume is not None:
-        ckpt = load_checkpoint(config.resume, model, trainer.optimizer, device=device)
+        ckpt = load_checkpoint(
+            config.resume,
+            model,
+            trainer.optimizer,
+            curiosity=curiosity,
+            curiosity_optimizer=trainer.curiosity_optimizer,
+            curriculum=curriculum,
+            device=device,
+        )
         start_step = int(ckpt.get("global_step", 0))
         start_update = int(ckpt.get("update", 0))
 
@@ -306,7 +409,14 @@ def run_ppo_training(
         model.hidden_dim,
         use_depth=config.use_depth,
     )
-    vec = make_vec_env(_make_env_fns(config, maps, reward_cfg), subprocess=not config.dummy_vec)
+    env_fns = _make_env_fns(
+        config,
+        maps,
+        reward_cfg,
+        tier_pools=tier_pools,
+        curriculum=curriculum,
+    )
+    vec = make_vec_env(env_fns, subprocess=not config.dummy_vec)
 
     start_time = time.perf_counter()
     global_step = start_step
@@ -351,11 +461,22 @@ def run_ppo_training(
                 total_exits += int(rstats["exits"])
                 total_deaths += int(rstats["deaths"])
 
+                promoted = False
+                if curriculum is not None and tier_pools is not None:
+                    promoted = curriculum.record(
+                        steps_delta=steps_per_update,
+                        episode_returns=ep_rets,
+                        exits=int(rstats["exits"]),
+                    )
+                    if promoted:
+                        new_tiers = curriculum.assign_env_tiers(config.num_envs)
+                        vec.call_each("set_wad_pool", [(tier_pools[t],) for t in new_tiers])
+
                 mean_ret = float(np.mean(recent_returns)) if recent_returns else 0.0
                 mean_len = float(np.mean(recent_lengths)) if recent_lengths else 0.0
                 elapsed = max(1e-6, time.perf_counter() - start_time)
 
-                rec = {
+                rec: dict[str, Any] = {
                     "update": update_idx,
                     "steps": global_step,
                     "episodes": total_episodes,
@@ -367,6 +488,12 @@ def run_ppo_training(
                     "device": device,
                     **last_losses,
                 }
+                if curriculum is not None:
+                    rec["curriculum_stage"] = curriculum.current_stage
+                    rec["curriculum_stage_steps"] = curriculum.stage_steps
+                    rec["curriculum_exit_rate"] = round(curriculum.rolling_exit_rate, 4)
+                    rec["curriculum_promotions"] = curriculum.promotions
+                    rec["curriculum_promoted"] = promoted
                 log_f.write(json.dumps(rec) + "\n")
                 log_f.flush()
 
@@ -379,6 +506,9 @@ def run_ppo_training(
                         global_step=global_step,
                         update=update_idx,
                         ppo_config=ppo_cfg,
+                        curiosity=curiosity,
+                        curiosity_optimizer=trainer.curiosity_optimizer,
+                        curriculum=curriculum,
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
                     save_checkpoint(
@@ -388,6 +518,9 @@ def run_ppo_training(
                         global_step=global_step,
                         update=update_idx,
                         ppo_config=ppo_cfg,
+                        curiosity=curiosity,
+                        curiosity_optimizer=trainer.curiosity_optimizer,
+                        curriculum=curriculum,
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
                 if recent_returns and mean_ret >= best_mean_return:
@@ -399,13 +532,16 @@ def run_ppo_training(
                         global_step=global_step,
                         update=update_idx,
                         ppo_config=ppo_cfg,
+                        curiosity=curiosity,
+                        curiosity_optimizer=trainer.curiosity_optimizer,
+                        curriculum=curriculum,
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
     finally:
         vec.close()
 
     elapsed = max(1e-6, time.perf_counter() - start_time)
-    return {
+    out_summary: dict[str, Any] = {
         "mode": "ppo",
         "device": device,
         "num_envs": config.num_envs,
@@ -421,14 +557,21 @@ def run_ppo_training(
         "best_checkpoint": str(best_ckpt) if best_ckpt.exists() else None,
         **last_losses,
     }
+    if curriculum is not None:
+        out_summary["curriculum_stage"] = curriculum.current_stage
+        out_summary["curriculum_promotions"] = curriculum.promotions
+        out_summary["curriculum_distribution"] = curriculum.tier_distribution()
+    return out_summary
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="DOOM RL training CLI (Phase 1 rollout + Phase 2 PPO)")
+    parser = argparse.ArgumentParser(
+        description="DOOM RL training CLI (Phase 1 rollout + Phase 2 PPO + Phase 3 curriculum/curiosity)"
+    )
     parser.add_argument("--mode", default="ppo", choices=("ppo", "rollout"), help="Training mode")
     parser.add_argument("--map", type=Path, default=DEFAULT_MAP, help="Path to training .wad file")
     parser.add_argument("--map-name", default="MAP01", help="Map lump name inside the WAD")
-    parser.add_argument("--map-dir", type=Path, default=None, help="Directory of .wad maps to cycle across envs")
+    parser.add_argument("--map-dir", type=Path, default=None, help="Directory of .wad maps or tier batch")
     parser.add_argument(
         "--tiers",
         nargs="+",
@@ -437,6 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate procedural maps for these tiers into training/maps/<run_name>",
     )
     parser.add_argument("--num-maps", type=int, default=16, help="Number of generated maps when --tiers is set")
+    parser.add_argument("--maps-per-tier", type=int, default=20, help="Generated maps per tier in --curriculum mode")
     parser.add_argument("--num-envs", type=int, default=8, help="Number of vectorized environments")
     parser.add_argument("--total-steps", type=int, default=50_000, help="Total environment steps")
     parser.add_argument("--episode-ticks", type=int, default=2100, help="ViZDoom tick cap per episode")
@@ -461,6 +605,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
     parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
     parser.add_argument("--ent-coef", type=float, default=0.02, help="Entropy bonus coefficient")
+
+    # Phase 3 curriculum + curiosity flags
+    parser.add_argument("--curriculum", action="store_true", default=False, help="Enable 5-stage tier curriculum")
+    parser.add_argument("--replay-mix", type=float, default=0.25, help="Fraction of envs sampling earlier stages")
+    parser.add_argument("--start-stage", type=int, default=0, help="Initial curriculum stage index (0..4)")
+    parser.add_argument("--stage-min-steps", type=int, default=None, help="Override min_steps for all stages")
+    parser.add_argument("--stage-exit-rate", type=float, default=None, help="Override target_exit_rate for stages")
+    parser.add_argument("--curiosity", action="store_true", default=False, help="Enable RND + dynamics curiosity")
+    parser.add_argument("--int-coef", type=float, default=0.25, help="Scale on normalised intrinsic reward")
+    parser.add_argument("--rnd-weight", type=float, default=0.5, help="Weight on RND error in intrinsic reward")
+    parser.add_argument("--forward-weight", type=float, default=0.5, help="Weight on forward error in intrinsic reward")
     return parser
 
 
@@ -473,6 +628,7 @@ def main(argv: list[str] | None = None) -> int:
         map_dir=args.map_dir,
         tiers=tuple(args.tiers) if args.tiers else (),
         num_maps=args.num_maps,
+        maps_per_tier=args.maps_per_tier,
         num_envs=args.num_envs,
         total_steps=args.total_steps,
         episode_ticks=args.episode_ticks,
@@ -487,6 +643,10 @@ def main(argv: list[str] | None = None) -> int:
         log_interval=args.log_interval,
         save_interval=args.save_interval,
         resume=args.resume,
+        curriculum=args.curriculum,
+        replay_mix=args.replay_mix,
+        start_stage=args.start_stage,
+        curiosity=args.curiosity,
     )
     if config.mode == "rollout":
         summary = run_phase1_rollout(config)
@@ -501,7 +661,39 @@ def main(argv: list[str] | None = None) -> int:
             gae_lambda=args.gae_lambda,
             ent_coef=args.ent_coef,
         )
-        summary = run_ppo_training(config, ppo_config=ppo_cfg)
+        int_cfg = (
+            IntrinsicConfig(
+                int_coef=args.int_coef,
+                rnd_weight=args.rnd_weight,
+                forward_weight=args.forward_weight,
+            )
+            if args.curiosity
+            else None
+        )
+        curr_cfg = None
+        if args.curriculum:
+            default_curr = CurriculumConfig(replay_mix_prob=args.replay_mix)
+            if args.stage_min_steps is not None or args.stage_exit_rate is not None:
+                gates = tuple(
+                    StageGate(
+                        stage=g.stage,
+                        min_steps=args.stage_min_steps if args.stage_min_steps is not None else g.min_steps,
+                        max_steps=g.max_steps,
+                        target_exit_rate=(
+                            args.stage_exit_rate if args.stage_exit_rate is not None else g.target_exit_rate
+                        ),
+                    )
+                    for g in default_curr.gates
+                )
+                curr_cfg = CurriculumConfig(replay_mix_prob=args.replay_mix, gates=gates)
+            else:
+                curr_cfg = default_curr
+        summary = run_ppo_training(
+            config,
+            ppo_config=ppo_cfg,
+            intrinsic_config=int_cfg,
+            curriculum_config=curr_cfg,
+        )
     print(json.dumps(summary, indent=2))
     return 0
 

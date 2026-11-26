@@ -59,13 +59,25 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 3 — Curriculum & curiosity
 
 **Log**
--
+- 2026-11-26: Rebased `yash` onto `origin/dev` (`bc5b8b6`, containing all Phase 2 merges from Krish, Om, Arun, Yash, and CI).
+- Implemented `training/doomrl/intrinsic.py`:
+  - `RunningMeanStd` (Welford/Chan scalar normaliser with `state_dict`/`load_state_dict` persistence).
+  - `RNDModule` (frozen target + trainable predictor over circular-ray + vitals encoder), `DynamicsCuriosityModule` (shared state encoder + inverse action head + forward dynamics head), and `IntrinsicCuriosity` combining normalised RND + forward novelty while masking out cross-episode `done` transitions.
+- Implemented `training/doomrl/curriculum.py`:
+  - `StageGate`, `CurriculumConfig`, `CurriculumManager`: 5-stage ladder (`warmup -> combat -> exploration -> progression -> gauntlet`) gated by `min_steps`, `max_steps`, rolling `target_exit_rate`, and optional `target_mean_return`, with `replay_mix_prob` (default `0.25`) across previously unlocked tiers and full checkpoint state persistence.
+- Extended `training/doomrl/reward.py` (`MultiMapDoomEnv` supporting `set_wad_pool` on `reset()`) and `training/doomrl/vec.py` (`call_each` for per-worker tier pool updates without respawning subprocesses).
+- Integrated `IntrinsicCuriosity` and `CurriculumManager` into `training/doomrl/ppo.py` (`RecurrentPPO`, `RolloutBuffer`, `save_checkpoint`/`load_checkpoint`) and `training/train.py` (`--curriculum`, `--curiosity`, `--replay-mix`, `--maps-per-tier`, `--stage-min-steps`, `--stage-exit-rate`, `--int-coef`).
+- Added `training/tests/test_phase3.py` and updated `training/README.md`.
 
-**Phase report**
-- Done:
+**Phase report** (at phase end)
+- Done: `training/doomrl/intrinsic.py`, `training/doomrl/curriculum.py`, `training/doomrl/reward.py` (`MultiMapDoomEnv`), `training/doomrl/vec.py` (`call_each`), `training/doomrl/ppo.py`, `training/train.py`, `training/tests/test_phase3.py`, `training/README.md`.
 - Verified by:
+  - `python -m pytest training/tests/test_phase3.py training/tests/test_ppo.py training/tests/test_training_phase1.py training/tests/test_models.py training/tests/test_mapgen.py -v` -> `60 passed, 4 skipped` in `22.35s` (note: Arun's `training/tests/test_agent.py` currently fails `2/2` on `dev` because `training/export.py` still passes a single tensor instead of `RecurrentState(gru, spatial)` to `DoomActorCritic`).
+  - `python training/train.py --dry-run --curriculum --curiosity --num-envs 4 --total-steps 4096 --episode-ticks 200 --stage-min-steps 512 --stage-exit-rate 0.5 --run-name phase3_smoke` -> exited `0`, `curriculum_promotions=4` (reached `gauntlet` with `0.75` current / `0.0625` per earlier tier replay distribution), `rnd_loss=5.16e-11`, `forward_loss=0.00167`, `inverse_loss=3.00`, `latest.pt` & `best.pt` saved.
 - Blocked / risks:
-- Carried into phase 4:
+  - `env/` (`doom_env`) is still missing from the repo checkout, so live ViZDoom multi-tier training and `validate.py` remain blocked locally.
+  - `training/export.py` (owned by Arun) needs updating for `RecurrentState(gru, spatial)` before `test_agent.py` and end-to-end weight export work.
+- Carried into phase 4: Full live multi-tier hyperparameter sweeps & checkpoint export once `env/` and `export.py` are updated.
 
 ---
 

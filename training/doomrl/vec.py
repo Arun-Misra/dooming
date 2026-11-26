@@ -115,6 +115,9 @@ class _BaseVecEnv:
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> list[Any]:
         raise NotImplementedError
 
+    def call_each(self, method_name: str, per_env_args: Sequence[tuple[Any, ...]]) -> list[Any]:
+        raise NotImplementedError
+
     def get_attr(self, name: str) -> list[Any]:
         raise NotImplementedError
 
@@ -187,6 +190,12 @@ class DummyVecEnv(_BaseVecEnv):
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> list[Any]:
         self._ensure_open()
         return [getattr(env, method_name)(*args, **kwargs) for env in self._envs]
+
+    def call_each(self, method_name: str, per_env_args: Sequence[tuple[Any, ...]]) -> list[Any]:
+        self._ensure_open()
+        if len(per_env_args) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} arg tuples, got {len(per_env_args)}")
+        return [getattr(env, method_name)(*args) for env, args in zip(self._envs, per_env_args, strict=True)]
 
     def get_attr(self, name: str) -> list[Any]:
         self._ensure_open()
@@ -289,6 +298,14 @@ class SubprocessVecEnv(_BaseVecEnv):
         self._ensure_open()
         for remote in self._remotes:
             remote.send(("call", (method_name, args, kwargs)))
+        return self._collect()
+
+    def call_each(self, method_name: str, per_env_args: Sequence[tuple[Any, ...]]) -> list[Any]:
+        self._ensure_open()
+        if len(per_env_args) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} arg tuples, got {len(per_env_args)}")
+        for remote, args in zip(self._remotes, per_env_args, strict=True):
+            remote.send(("call", (method_name, args, {})))
         return self._collect()
 
     def get_attr(self, name: str) -> list[Any]:

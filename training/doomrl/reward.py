@@ -449,9 +449,21 @@ def make_shaped_doom_env(
     render_buffers: bool,
     dry_run: bool,
     reward_config: RewardConfig,
-) -> ShapedDoomEnv:
-    """Picklable factory creating a ``ShapedDoomEnv`` for ``spawn`` workers."""
+    wad_pool: tuple[str, ...] | list[str] | None = None,
+    seed: int = 0,
+) -> ShapedDoomEnv | MultiMapDoomEnv:
+    """Picklable factory creating a shaped DOOM env for ``spawn`` workers."""
     max_steps = max(1, episode_ticks // 4)
+    if wad_pool:
+        return MultiMapDoomEnv(
+            wad_pool=list(wad_pool),
+            map_name=map_name,
+            episode_ticks=episode_ticks,
+            render_buffers=render_buffers,
+            dry_run=dry_run,
+            reward_config=reward_config,
+            seed=seed,
+        )
     if dry_run:
         base_env: Any = SyntheticDoomEnv(
             episode_ticks=episode_ticks,
@@ -467,3 +479,105 @@ def make_shaped_doom_env(
             render_buffers=render_buffers,
         )
     return ShapedDoomEnv(base_env, reward_config=reward_config, max_steps=max_steps)
+
+
+class MultiMapDoomEnv:
+    """Shaped DOOM wrapper that samples across a dynamic pool of WADs on ``reset()``.
+
+    Supports ``set_wad_pool(wad_paths)`` via ``SubprocessVecEnv.call`` so a
+    curriculum manager can shift tier distributions without respawning workers.
+    """
+
+    def __init__(
+        self,
+        wad_pool: list[str],
+        *,
+        map_name: str = "MAP01",
+        episode_ticks: int = 2100,
+        render_buffers: bool = False,
+        dry_run: bool = False,
+        reward_config: RewardConfig | None = None,
+        seed: int = 0,
+    ) -> None:
+        if not wad_pool:
+            raise ValueError("wad_pool must be non-empty")
+        self._wad_pool = list(wad_pool)
+        self._map_name = map_name
+        self._episode_ticks = episode_ticks
+        self._render_buffers = render_buffers
+        self._dry_run = dry_run
+        self._reward_config = reward_config or RewardConfig()
+        self._max_steps = max(1, episode_ticks // 4)
+        self._rng = np.random.default_rng(seed)
+
+        self._current_wad: str | None = None
+        self._inner: ShapedDoomEnv | None = None
+        self._ensure_env(self._wad_pool[0])
+
+    @property
+    def observation_space(self) -> Any:
+        assert self._inner is not None
+        return self._inner.observation_space
+
+    @property
+    def action_space(self) -> Any:
+        assert self._inner is not None
+        return self._inner.action_space
+
+    @property
+    def current_wad(self) -> str | None:
+        return self._current_wad
+
+    def set_wad_pool(self, wad_pool: list[str]) -> int:
+        """Replace the worker's WAD pool for subsequent resets; returns pool size."""
+        if not wad_pool:
+            raise ValueError("wad_pool must be non-empty")
+        self._wad_pool = list(wad_pool)
+        return len(self._wad_pool)
+
+    def _build_base(self, wad_path: str) -> Any:
+        if self._dry_run:
+            return SyntheticDoomEnv(
+                episode_ticks=self._episode_ticks,
+                render_buffers=self._render_buffers,
+            )
+        from doom_env import make_env
+
+        return make_env(
+            wad_path,
+            self._map_name,
+            episode_ticks=self._episode_ticks,
+            render_buffers=self._render_buffers,
+        )
+
+    def _ensure_env(self, wad_path: str) -> None:
+        if self._inner is not None and self._current_wad == wad_path:
+            return
+        if self._inner is not None:
+            self._inner.close()
+        base = self._build_base(wad_path)
+        self._inner = ShapedDoomEnv(base, reward_config=self._reward_config, max_steps=self._max_steps)
+        self._current_wad = wad_path
+
+    def privileged_state(self) -> dict[str, Any]:
+        assert self._inner is not None
+        return self._inner.privileged_state()
+
+    def reset(self, seed: int | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        chosen = self._wad_pool[int(self._rng.integers(0, len(self._wad_pool)))]
+        self._ensure_env(chosen)
+        assert self._inner is not None
+        obs, info = self._inner.reset(seed=seed)
+        info["wad_path"] = chosen
+        return obs, info
+
+    def step(self, action: Any) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        assert self._inner is not None
+        return self._inner.step(action)
+
+    def close(self) -> None:
+        if self._inner is not None:
+            self._inner.close()
+            self._inner = None
