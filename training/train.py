@@ -18,11 +18,26 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+# Windows/macOS spawn re-imports this module in every env worker. Keep the
+# worker import light: torch and the training-only modules are only needed in
+# the parent. Loading torch in 20 workers exhausts the paging file.
+if __name__ != "__mp_main__":
+    import torch
+
+    from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity
+    from training.doomrl.models import DoomActorCritic
+    from training.doomrl.ppo import (
+        PPOConfig,
+        RecurrentPPO,
+        RolloutBuffer,
+        load_checkpoint,
+        save_checkpoint,
+    )
 
 from training.doomrl.curriculum import (
     STAGES,
@@ -31,9 +46,6 @@ from training.doomrl.curriculum import (
     StageGate,
     scaled_stage_gates,
 )
-from training.doomrl.intrinsic import IntrinsicConfig, IntrinsicCuriosity
-from training.doomrl.models import DoomActorCritic
-from training.doomrl.ppo import PPOConfig, RecurrentPPO, RolloutBuffer, load_checkpoint, save_checkpoint
 from training.doomrl.reward import (
     MultiMapDoomEnv,
     RewardConfig,
