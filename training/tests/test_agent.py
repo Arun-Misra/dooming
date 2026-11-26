@@ -1,13 +1,15 @@
-"""Contract tests for the exported evaluation agent (Arun, phase 2).
+"""Contract tests for the exported evaluation agent (Arun, phases 2-4).
 
-These use a randomly initialised export: they verify the export -> load -> act
-path, not policy quality. Latency and memory remain `validate.py`'s job.
+These use a randomly initialised export: they verify export -> load -> act and the
+submission model wiring, not policy quality. Latency and memory remain
+`validate.py`'s job.
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
+import torch
 
 pytest.importorskip("torch")
 
@@ -15,10 +17,9 @@ pytest.importorskip("torch")
 def test_export_load_and_act(tmp_path, monkeypatch):
     from training.export import export_policy
 
-    export_policy(tmp_path, seed=0)
-    assert (tmp_path / "policy.pt").is_file()
-    assert (tmp_path / "meta.json").is_file()
-    monkeypatch.setenv("DOOM_AGENT_WEIGHTS_DIR", str(tmp_path))
+    weights = export_policy(tmp_path, seed=0)
+    assert weights.is_file()
+    monkeypatch.setenv("DOOM_AGENT_WEIGHTS", str(weights))
 
     pytest.importorskip("vizdoom")
     from doom_env import make_env
@@ -51,14 +52,22 @@ def test_export_load_and_act(tmp_path, monkeypatch):
         env.close()
 
 
-def test_meta_matches_contract(tmp_path):
+def test_checkpoint_payload_matches_submission_model(tmp_path):
     from training.export import export_policy
 
-    export_policy(tmp_path, seed=1)
-    import json
+    weights = export_policy(tmp_path, seed=1)
+    blob = torch.load(weights, map_location="cpu", weights_only=False)
 
-    meta = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
-    assert meta["num_actions"] == len(meta["macro_actions"]) == 22
-    assert all(len(row) == 9 for row in meta["macro_actions"])
-    assert len(meta["norm"]["vitals_scale"]) == 17
-    assert meta["num_rays"] == 64
+    assert {"model_state_dict", "model_config", "obs_norm_stats"} <= set(blob)
+    assert blob["trained"] is False
+    assert blob["model_config"]["num_actions"] == 22
+    assert len(blob["obs_norm_stats"]["vitals_scale"]) == 17
+    assert blob["obs_norm_stats"]["clip_range"] == 10.0
+
+    # The submission loader accepts the payload and reports the same macro table.
+    from submission.model import DoomPolicy, load_policy
+
+    policy, norm_stats, macro = load_policy(weights)
+    assert isinstance(policy, DoomPolicy)
+    assert macro.shape == (22, 9)
+    assert len(norm_stats["vitals_scale"]) == 17
