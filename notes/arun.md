@@ -147,6 +147,12 @@ session, and complete the phase report before opening the phase PR to `dev`.
   ViZDoom window is not possible with this wheel (raw engine + explicit
   `SDL_VIDEODRIVER=windows` still creates no SDL window), so `--mode window` is kept
   only for machines where it does work.
+- 2026-11-26 — Concurrent run support: `training/scripts/parallel_train.ps1` starts
+  three preset runs headless (balanced / high_explore / combat_focus, 7 envs each) and
+  attaches one live browser viewer to `run_balanced/latest.pt`; `watch.py --reload`
+  re-loads the policy whenever a new checkpoint lands, so the visible run tracks
+  training. All training is headless (the engine cannot create a window here); the
+  viewer is the "live" one.
 - Docker image build + `validate.py --docker` are running/pending on this machine;
   numbers go into the phase report when they complete.
 
