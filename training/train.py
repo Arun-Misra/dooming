@@ -550,6 +550,7 @@ def run_ppo_training(
                     "mean_return": mean_ret,
                     "mean_length": mean_len,
                     "sps": round((global_step - start_step) / elapsed, 1),
+                    "intrinsic_reward_mean": round(float(rstats.get("int_reward_mean", 0.0)), 5),
                     "device": device,
                     **last_losses,
                 }

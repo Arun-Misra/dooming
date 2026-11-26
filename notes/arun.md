@@ -153,6 +153,16 @@ session, and complete the phase report before opening the phase PR to `dev`.
   re-loads the policy whenever a new checkpoint lands, so the visible run tracks
   training. All training is headless (the engine cannot create a window here); the
   viewer is the "live" one.
+- 2026-11-26 — End-to-end GPU verification (RTX 4070, torch 2.11+cu128): a 2,048-step
+  curriculum+curiosity run completed cleanly — finite losses (policy −0.017, value 4.18),
+  entropy 3.07, approx_kl 0.0063, explained variance 0.065, intrinsic reward mean 0.214,
+  `best.pt` + `latest.pt` written. Map-gating invariant checked across 10 seeds × 5 tiers
+  (50 maps): exit is unreachable with locks closed on progression/gauntlet and reachable
+  otherwise — 0 failures.
+- 2026-11-26 — Live viewer now has a third panel: the walls the agent has actually swept
+  with its rays, accumulated in the world frame (privileged pose used for placement only,
+  never fed to the policy), plus an explored trail. Adjacent ray hits are connected into
+  segments so the map reads as walls, not dots. `--save-last` writes the composed frame.
 - Docker image build + `validate.py --docker` are running/pending on this machine;
   numbers go into the phase report when they complete.
 
