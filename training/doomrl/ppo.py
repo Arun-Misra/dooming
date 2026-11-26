@@ -1,8 +1,8 @@
-"""Recurrent PPO with GAE, truncated-BPTT minibatches, and atomic checkpoints.
+"""Recurrent PPO with GAE, truncated-BPTT minibatches, curiosity, and checkpoints.
 
 Integrates with Krish's ``obs.encode_obs`` and ``models.DoomActorCritic``
-(GRU(256), 22 macro-actions mapped to MultiBinary(9)). Training-only module;
-never imported by ``submission/``.
+(GRU(256) + 24-ch ConvGRU spatial memory, 22 macro-actions -> MultiBinary(9)),
+and optional Phase 3 ``IntrinsicCuriosity`` auxiliary heads. Training-only.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -25,6 +25,10 @@ from .models import (
     macro_to_buttons,
 )
 from .obs import OBS_NORM_STATS, encode_obs
+
+if TYPE_CHECKING:
+    from .curriculum import CurriculumManager
+    from .intrinsic import IntrinsicCuriosity
 
 
 @dataclass(slots=True)
@@ -60,25 +64,7 @@ def compute_gae(
     bootstrap_values: torch.Tensor | None = None,
     truncated_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute Generalized Advantage Estimation (GAE-Lambda) over (T, B) rollouts.
-
-    Args:
-        rewards: (T, B) step rewards.
-        values: (T, B) value predictions V(s_t).
-        dones_after: (T, B) bool/float mask, True when step t ended the episode.
-        next_value: (B,) bootstrap value V(s_T) after the final rollout step.
-        gamma: discount factor.
-        gae_lambda: GAE smoothing factor.
-        bootstrap_values: optional (T, B) values V(s_terminal) for time-limit
-            truncated steps where ``truncated_mask[t, b]`` is True.
-        truncated_mask: optional (T, B) bool mask indicating time-limit truncation
-            (not true terminal death/exit), allowing value bootstrapping across
-            auto-reset boundaries.
-
-    Returns:
-        advantages: (T, B) float32 tensor.
-        returns: (T, B) float32 tensor (advantages + values).
-    """
+    """Compute Generalized Advantage Estimation (GAE-Lambda) over (T, B) rollouts."""
     t_len, batch = rewards.shape
     advantages = torch.zeros((t_len, batch), dtype=torch.float32, device=rewards.device)
     last_gae = torch.zeros(batch, dtype=torch.float32, device=rewards.device)
@@ -91,11 +77,7 @@ def compute_gae(
     )
 
     for t in reversed(range(t_len)):
-        if t == t_len - 1:
-            base_next_val = next_value
-        else:
-            base_next_val = values[t + 1]
-
+        base_next_val = next_value if t == t_len - 1 else values[t + 1]
         next_nonterminal = 1.0 - done_f[t]
         if bootstrap_values is not None and trunc_b[t].any():
             eff_next_val = torch.where(trunc_b[t], bootstrap_values[t], base_next_val)
@@ -105,7 +87,6 @@ def compute_gae(
             eff_nonterminal = next_nonterminal
 
         delta = rewards[t] + gamma * eff_next_val * eff_nonterminal - values[t]
-        # GAE recursion resets across any episode boundary (terminated or truncated).
         last_gae = delta + gamma * gae_lambda * next_nonterminal * last_gae
         advantages[t] = last_gae
 
@@ -174,6 +155,7 @@ class RolloutBuffer:
         self.log_probs = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
         self.values = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
         self.rewards = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
+        self.intrinsic_rewards = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
         self.dones_after = torch.zeros((rollout_steps, num_envs), dtype=torch.bool)
         self.truncated_after = torch.zeros((rollout_steps, num_envs), dtype=torch.bool)
         self.bootstrap_values = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
@@ -197,6 +179,7 @@ class RolloutBuffer:
         value: torch.Tensor,
         reward: np.ndarray | torch.Tensor,
         done_after: np.ndarray | torch.Tensor,
+        intrinsic_reward: np.ndarray | torch.Tensor | None = None,
         truncated_after: np.ndarray | torch.Tensor | None = None,
         bootstrap_value: torch.Tensor | None = None,
     ) -> None:
@@ -212,6 +195,10 @@ class RolloutBuffer:
         self.log_probs[t].copy_(log_prob.detach().cpu())
         self.values[t].copy_(value.detach().cpu())
         self.rewards[t].copy_(torch.as_tensor(reward, dtype=torch.float32))
+        if intrinsic_reward is not None:
+            self.intrinsic_rewards[t].copy_(torch.as_tensor(intrinsic_reward, dtype=torch.float32))
+        else:
+            self.intrinsic_rewards[t].zero_()
         self.dones_after[t].copy_(torch.as_tensor(done_after, dtype=torch.bool))
         if truncated_after is not None:
             self.truncated_after[t].copy_(torch.as_tensor(truncated_after, dtype=torch.bool))
@@ -232,9 +219,12 @@ def save_checkpoint(
     global_step: int,
     update: int,
     ppo_config: PPOConfig,
+    curiosity: IntrinsicCuriosity | None = None,
+    curiosity_optimizer: torch.optim.Optimizer | None = None,
+    curriculum: CurriculumManager | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Atomically save model weights, optimizer state, and normalisation stats."""
+    """Atomically save model weights, optimizer state, curiosity/curriculum state, and norm stats."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f"{target.name}.tmp")
@@ -251,6 +241,13 @@ def save_checkpoint(
         "ppo_config": asdict(ppo_config),
         "obs_norm_stats": OBS_NORM_STATS,
     }
+    if curiosity is not None:
+        payload["curiosity_state_dict"] = curiosity.state_dict()
+        payload["curiosity_extra"] = curiosity.extra_state_dict()
+    if curiosity_optimizer is not None:
+        payload["curiosity_optimizer_state_dict"] = curiosity_optimizer.state_dict()
+    if curriculum is not None:
+        payload["curriculum_state_dict"] = curriculum.state_dict()
     if extra:
         payload["extra"] = extra
     torch.save(payload, tmp_path)
@@ -263,18 +260,29 @@ def load_checkpoint(
     model: DoomActorCritic,
     optimizer: torch.optim.Optimizer | None = None,
     *,
+    curiosity: IntrinsicCuriosity | None = None,
+    curiosity_optimizer: torch.optim.Optimizer | None = None,
+    curriculum: CurriculumManager | None = None,
     device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
-    """Load a checkpoint saved by ``save_checkpoint`` into ``model`` (and ``optimizer``)."""
+    """Load a checkpoint saved by ``save_checkpoint`` into model and optional components."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
     if optimizer is not None and "optimizer_state_dict" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    if curiosity is not None and "curiosity_state_dict" in ckpt:
+        curiosity.load_state_dict(ckpt["curiosity_state_dict"])
+        if "curiosity_extra" in ckpt:
+            curiosity.load_extra_state_dict(ckpt["curiosity_extra"])
+    if curiosity_optimizer is not None and "curiosity_optimizer_state_dict" in ckpt:
+        curiosity_optimizer.load_state_dict(ckpt["curiosity_optimizer_state_dict"])
+    if curriculum is not None and "curriculum_state_dict" in ckpt:
+        curriculum.load_state_dict(ckpt["curriculum_state_dict"])
     return ckpt
 
 
 class RecurrentPPO:
-    """Custom recurrent PPO trainer for ``DoomActorCritic``."""
+    """Custom recurrent PPO trainer for ``DoomActorCritic`` with optional curiosity."""
 
     def __init__(
         self,
@@ -282,6 +290,8 @@ class RecurrentPPO:
         config: PPOConfig | None = None,
         *,
         device: torch.device | str = "cpu",
+        curiosity: IntrinsicCuriosity | None = None,
+        curiosity_lr: float | None = None,
     ) -> None:
         self.model = model
         self.config = config or PPOConfig()
@@ -292,6 +302,16 @@ class RecurrentPPO:
             lr=self.config.lr,
             eps=self.config.adam_eps,
         )
+
+        self.curiosity = curiosity
+        self.curiosity_optimizer: torch.optim.Optimizer | None = None
+        if self.curiosity is not None:
+            self.curiosity.to(self.device)
+            self.curiosity_optimizer = torch.optim.Adam(
+                self.curiosity.parameters(),
+                lr=curiosity_lr if curiosity_lr is not None else self.config.lr,
+                eps=self.config.adam_eps,
+            )
 
     def _encode(self, raw_obs: dict[str, Any]) -> dict[str, torch.Tensor]:
         return encode_obs(raw_obs, device=self.device, include_depth=self.model.use_depth)
@@ -352,6 +372,8 @@ class RecurrentPPO:
         """Collect ``config.rollout_steps`` across ``vec_env`` into ``buffer``."""
         buffer.reset()
         self.model.eval()
+        if self.curiosity is not None:
+            self.curiosity.eval()
 
         ep_returns = np.zeros(vec_env.num_envs, dtype=np.float64)
         ep_lengths = np.zeros(vec_env.num_envs, dtype=np.int64)
@@ -361,14 +383,14 @@ class RecurrentPPO:
         deaths = 0
 
         cur_obs = obs
+        cur_enc_obs = self._encode(cur_obs)
         cur_hidden = hidden
         cur_ep_start = episode_start
 
         for _ in range(self.config.rollout_steps):
-            enc_obs = self._encode(cur_obs)
             with torch.no_grad():
                 logits, value, next_hidden = self.model(
-                    enc_obs,
+                    cur_enc_obs,
                     hidden=cur_hidden,
                     done=cur_ep_start,
                 )
@@ -381,22 +403,37 @@ class RecurrentPPO:
             done_after = np.logical_or(terms, truncs)
             trunc_only = np.logical_and(truncs, np.logical_not(terms))
             boot_vals = self._compute_truncation_bootstrap(infos, trunc_only, next_hidden)
+            next_enc_obs = self._encode(next_obs)
 
-            # Store zeroed hidden state if cur_ep_start reset it before this step.
+            if self.curiosity is not None:
+                done_t = torch.as_tensor(done_after, dtype=torch.bool, device=self.device)
+                int_rew = self.curiosity.compute_intrinsic_reward(
+                    cur_enc_obs, next_enc_obs, action, done_t
+                )
+                total_rew = (
+                    self.curiosity.config.ext_coef * torch.as_tensor(rewards, dtype=torch.float32, device=self.device)
+                    + int_rew
+                ).cpu()
+            else:
+                int_rew = None
+                total_rew = rewards
+
             hidden_entering = _mask_hidden(cur_hidden, cur_ep_start)
             buffer.add(
-                encoded_obs=enc_obs,
+                encoded_obs=cur_enc_obs,
                 hidden_in=hidden_entering,
                 episode_start=cur_ep_start,
                 action=action,
                 log_prob=log_prob,
                 value=value,
-                reward=rewards,
+                reward=total_rew,
+                intrinsic_reward=int_rew,
                 done_after=done_after,
                 truncated_after=trunc_only,
                 bootstrap_value=boot_vals,
             )
 
+            # Track extrinsic episode returns for clean curriculum/evaluation signals.
             ep_returns += rewards
             ep_lengths += 1
             for i in range(vec_env.num_envs):
@@ -412,6 +449,7 @@ class RecurrentPPO:
                     ep_lengths[i] = 0
 
             cur_obs = next_obs
+            cur_enc_obs = next_enc_obs
             cur_ep_start = torch.as_tensor(done_after, dtype=torch.bool, device=self.device)
             cur_hidden = _mask_hidden(next_hidden, cur_ep_start)
 
@@ -420,6 +458,7 @@ class RecurrentPPO:
             "completed_lengths": completed_lengths,
             "exits": exits,
             "deaths": deaths,
+            "int_reward_mean": float(buffer.intrinsic_rewards.mean().item()),
         }
         return cur_obs, cur_hidden, cur_ep_start, stats
 
@@ -432,7 +471,7 @@ class RecurrentPPO:
         *,
         progress: float | None = None,
     ) -> dict[str, float]:
-        """Run GAE + recurrent PPO epochs over ``buffer``."""
+        """Run GAE + recurrent PPO epochs (and optional curiosity updates) over ``buffer``."""
         cfg = self.config
         if cfg.anneal_lr and progress is not None:
             frac = max(0.0, 1.0 - float(progress))
@@ -458,18 +497,32 @@ class RecurrentPPO:
                 truncated_mask=buffer.truncated_after,
             )
 
+        all_next_obs: dict[str, torch.Tensor] | None = None
+        if self.curiosity is not None:
+            all_next_obs = {
+                k: torch.cat([buffer.obs[k][1:], enc_next[k].detach().cpu().unsqueeze(0)], dim=0)
+                for k in ("rays", "vitals")
+            }
+
         t_len, num_envs = buffer.rewards.shape
         envs_per_mb = max(1, num_envs // max(1, cfg.num_minibatches))
         chunk_len = max(1, min(cfg.chunk_len, t_len))
         chunk_starts = list(range(0, t_len, chunk_len))
 
         self.model.train()
+        if self.curiosity is not None:
+            self.curiosity.train()
+
         pg_losses: list[float] = []
         v_losses: list[float] = []
         entropies: list[float] = []
         approx_kls: list[float] = []
         clipfracs: list[float] = []
         grad_norms: list[float] = []
+        rnd_losses: list[float] = []
+        fwd_losses: list[float] = []
+        inv_losses: list[float] = []
+        inv_accs: list[float] = []
 
         stop_early = False
         for _ in range(cfg.update_epochs):
@@ -525,6 +578,32 @@ class RecurrentPPO:
                     grad_norm = nn.utils.clip_grad_norm_(self.model.parameters(), cfg.max_grad_norm)
                     self.optimizer.step()
 
+                    if self.curiosity is not None and self.curiosity_optimizer is not None and all_next_obs is not None:
+                        c_len = (t1 - t0) * mb_envs.numel()
+                        flat_t = {
+                            k: mb_obs[k].reshape(c_len, *mb_obs[k].shape[2:])
+                            for k in ("rays", "vitals")
+                        }
+                        flat_tp1 = {
+                            k: all_next_obs[k][t0:t1, mb_envs].to(self.device).reshape(c_len, *mb_obs[k].shape[2:])
+                            for k in ("rays", "vitals")
+                        }
+                        flat_act = mb_actions.reshape(c_len)
+                        flat_done = buffer.dones_after[t0:t1, mb_envs].to(self.device).reshape(c_len)
+
+                        aux_loss, aux_metrics = self.curiosity.compute_losses(
+                            flat_t, flat_tp1, flat_act, flat_done
+                        )
+                        self.curiosity_optimizer.zero_grad(set_to_none=True)
+                        aux_loss.backward()
+                        nn.utils.clip_grad_norm_(self.curiosity.parameters(), cfg.max_grad_norm)
+                        self.curiosity_optimizer.step()
+
+                        rnd_losses.append(aux_metrics["rnd_loss"])
+                        fwd_losses.append(aux_metrics["forward_loss"])
+                        inv_losses.append(aux_metrics["inverse_loss"])
+                        inv_accs.append(aux_metrics["inv_acc"])
+
                     pg_losses.append(float(pg_loss.detach()))
                     v_losses.append(float(v_loss.detach()))
                     entropies.append(float(entropy.detach()))
@@ -540,7 +619,7 @@ class RecurrentPPO:
             if stop_early:
                 break
 
-        return {
+        out = {
             "policy_loss": float(np.mean(pg_losses)),
             "value_loss": float(np.mean(v_losses)),
             "entropy": float(np.mean(entropies)),
@@ -549,4 +628,11 @@ class RecurrentPPO:
             "grad_norm": float(np.mean(grad_norms)),
             "explained_variance": _explained_variance(buffer.values, returns),
             "lr": float(self.optimizer.param_groups[0]["lr"]),
+            "int_reward_mean": float(buffer.intrinsic_rewards.mean().item()),
         }
+        if rnd_losses:
+            out["rnd_loss"] = float(np.mean(rnd_losses))
+            out["forward_loss"] = float(np.mean(fwd_losses))
+            out["inverse_loss"] = float(np.mean(inv_losses))
+            out["inv_acc"] = float(np.mean(inv_accs))
+        return out
