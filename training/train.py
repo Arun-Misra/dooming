@@ -36,7 +36,7 @@ from training.doomrl.reward import (
     make_shaped_doom_env,
 )
 from training.doomrl.vec import make_vec_env
-from training.mapgen.batch import generate_batch
+from training.mapgen.batch import generate_batch, verify_manifest
 from training.mapgen.layout import TIERS, generate_layout
 from training.mapgen.wad import write_wad
 
@@ -46,6 +46,7 @@ DEFAULT_RUN_DIR = REPO_ROOT / "training" / "runs"
 DEFAULT_MAP_OUT_DIR = REPO_ROOT / "training" / "maps"
 
 __all__ = [
+    "HYPERPARAM_PRESETS",
     "MultiMapDoomEnv",
     "ShapedDoomEnv",
     "SyntheticDoomEnv",
@@ -54,11 +55,54 @@ __all__ = [
     "discover_maps",
     "discover_tier_pools",
     "generate_training_maps",
+    "get_preset",
     "main",
     "resolve_device",
+    "run_hyperparam_sweep",
     "run_phase1_rollout",
     "run_ppo_training",
 ]
+
+
+HYPERPARAM_PRESETS: dict[str, dict[str, Any]] = {
+    "balanced": {
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5},
+        "intrinsic": {"int_coef": 0.20, "rnd_weight": 0.5, "forward_weight": 0.5},
+        "reward": {},
+        "replay_mix": 0.25,
+    },
+    "high_explore": {
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 2.5e-4, "ent_coef": 0.035, "clip_coef": 0.2, "vf_coef": 0.5},
+        "intrinsic": {"int_coef": 0.35, "rnd_weight": 0.6, "forward_weight": 0.4},
+        "reward": {"exploration_reward": 0.25, "key_reward": 4.0, "locked_door_reward": 2.5},
+        "replay_mix": 0.30,
+    },
+    "combat_focus": {
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.015, "clip_coef": 0.15, "vf_coef": 0.5},
+        "intrinsic": {"int_coef": 0.15, "rnd_weight": 0.4, "forward_weight": 0.6},
+        "reward": {"kill_reward": 2.5, "damage_dealt_scale": 0.015, "damage_taken_scale": -0.03},
+        "replay_mix": 0.25,
+    },
+    "fast_smoke": {
+        "ppo": {"rollout_steps": 32, "num_minibatches": 2, "chunk_len": 16, "update_epochs": 2, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5},
+        "intrinsic": {"int_coef": 0.20, "rnd_weight": 0.5, "forward_weight": 0.5},
+        "reward": {},
+        "replay_mix": 0.25,
+    },
+}
+
+
+def get_preset(name: str) -> dict[str, Any]:
+    """Return fresh ``PPOConfig``, ``IntrinsicConfig``, ``RewardConfig``, and ``replay_mix`` for ``name``."""
+    if name not in HYPERPARAM_PRESETS:
+        raise ValueError(f"Unknown preset {name!r}; expected one of {tuple(HYPERPARAM_PRESETS)}")
+    spec = HYPERPARAM_PRESETS[name]
+    return {
+        "ppo_config": PPOConfig(**spec["ppo"]),
+        "intrinsic_config": IntrinsicConfig(**spec["intrinsic"]),
+        "reward_config": RewardConfig(**spec["reward"]),
+        "replay_mix": float(spec["replay_mix"]),
+    }
 
 
 @dataclass(slots=True)
@@ -173,6 +217,10 @@ def discover_tier_pools(
         manifest = resolved / "manifest.json"
         if manifest.is_file():
             data = json.loads(manifest.read_text(encoding="utf-8"))
+            if any("sha256" in m for m in data.get("maps", [])):
+                ok, errors = verify_manifest(manifest)
+                if not ok:
+                    raise RuntimeError(f"Frozen manifest verification failed for {manifest}: {errors[:3]}")
             pools: dict[str, list[str]] = {t: [] for t in STAGES}
             for rec in data.get("maps", []):
                 tier = rec.get("tier")
@@ -379,6 +427,19 @@ def run_ppo_training(
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
+    (out_dir / "run_config.json").write_text(
+        json.dumps(
+            {
+                "train_config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(config).items()},
+                "ppo_config": asdict(ppo_cfg),
+                "reward_config": asdict(reward_cfg),
+                "intrinsic_config": asdict(curiosity.config) if curiosity is not None else None,
+                "curriculum_config": asdict(curriculum.config) if curriculum is not None else None,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
     model = DoomActorCritic(use_depth=config.use_depth)
     trainer = RecurrentPPO(model, ppo_cfg, device=device, curiosity=curiosity)
@@ -425,7 +486,7 @@ def run_ppo_training(
     total_episodes = 0
     total_exits = 0
     total_deaths = 0
-    best_mean_return = float("-inf")
+    best_score = (-1, float("-inf"))
     last_losses: dict[str, float] = {}
     latest_ckpt = ckpt_dir / "latest.pt"
     best_ckpt = ckpt_dir / "best.pt"
@@ -523,8 +584,10 @@ def run_ppo_training(
                         curriculum=curriculum,
                         extra={"mean_return": mean_ret, "exits": total_exits},
                     )
-                if recent_returns and mean_ret >= best_mean_return:
-                    best_mean_return = mean_ret
+                cur_stage_idx = curriculum.stage_idx if curriculum is not None else 0
+                cur_score = (cur_stage_idx, mean_ret)
+                if recent_returns and cur_score >= best_score:
+                    best_score = cur_score
                     save_checkpoint(
                         best_ckpt,
                         model=model,
@@ -535,7 +598,7 @@ def run_ppo_training(
                         curiosity=curiosity,
                         curiosity_optimizer=trainer.curiosity_optimizer,
                         curriculum=curriculum,
-                        extra={"mean_return": mean_ret, "exits": total_exits},
+                        extra={"mean_return": mean_ret, "exits": total_exits, "stage_idx": cur_stage_idx},
                     )
     finally:
         vec.close()
@@ -562,6 +625,100 @@ def run_ppo_training(
         out_summary["curriculum_promotions"] = curriculum.promotions
         out_summary["curriculum_distribution"] = curriculum.tier_distribution()
     return out_summary
+
+
+def run_hyperparam_sweep(
+    base_config: TrainConfig,
+    presets: tuple[str, ...],
+    *,
+    curriculum_config: CurriculumConfig | None = None,
+) -> dict[str, Any]:
+    """Run multiple hyperparameter presets, rank results, and report the winning checkpoint."""
+    if not presets:
+        raise ValueError("presets must be non-empty")
+    sweep_name = base_config.run_name or time.strftime("sweep_%Y%m%d_%H%M%S")
+    base_run_dir = base_config.run_dir if base_config.run_dir.is_absolute() else (REPO_ROOT / base_config.run_dir)
+    sweep_dir = base_run_dir / sweep_name
+    sweep_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[dict[str, Any]] = []
+    stage_order = {stage: idx for idx, stage in enumerate(STAGES)}
+
+    for idx, preset_name in enumerate(presets):
+        p = get_preset(preset_name)
+        trial_cfg = TrainConfig(
+            mode="ppo",
+            map_path=base_config.map_path,
+            map_name=base_config.map_name,
+            map_dir=base_config.map_dir,
+            tiers=base_config.tiers,
+            num_maps=base_config.num_maps,
+            maps_per_tier=base_config.maps_per_tier,
+            num_envs=base_config.num_envs,
+            total_steps=base_config.total_steps,
+            episode_ticks=base_config.episode_ticks,
+            seed=base_config.seed + idx,
+            device=base_config.device,
+            run_dir=sweep_dir,
+            run_name=f"{idx:02d}_{preset_name}",
+            render_buffers=base_config.render_buffers,
+            use_depth=base_config.use_depth,
+            dummy_vec=base_config.dummy_vec,
+            dry_run=base_config.dry_run,
+            log_interval=base_config.log_interval,
+            save_interval=base_config.save_interval,
+            curriculum=base_config.curriculum,
+            replay_mix=p["replay_mix"],
+            start_stage=base_config.start_stage,
+            curiosity=base_config.curiosity,
+        )
+        curr_cfg = curriculum_config
+        if trial_cfg.curriculum and curr_cfg is None:
+            curr_cfg = CurriculumConfig(replay_mix_prob=p["replay_mix"])
+        summary = run_ppo_training(
+            trial_cfg,
+            ppo_config=p["ppo_config"],
+            reward_config=p["reward_config"],
+            intrinsic_config=p["intrinsic_config"] if trial_cfg.curiosity else None,
+            curriculum_config=curr_cfg,
+        )
+        summary["preset"] = preset_name
+        results.append(summary)
+
+    ranked = sorted(
+        results,
+        key=lambda r: (
+            stage_order.get(r.get("curriculum_stage", "warmup"), 0),
+            int(r.get("exits", 0)),
+            float(r.get("mean_return", 0.0)),
+        ),
+        reverse=True,
+    )
+    winner = ranked[0]
+    md_lines = [
+        f"# Hyperparameter Sweep ({sweep_name})",
+        "",
+        "| Rank | Preset | Stage | Exits | Mean Return | Explained Var | SPS | Checkpoint |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for rank, row in enumerate(ranked, start=1):
+        md_lines.append(
+            f"| {rank} | {row['preset']} | {row.get('curriculum_stage', '-')} "
+            f"| {row['exits']} | {row['mean_return']:.2f} "
+            f"| {row.get('explained_variance', 0.0):.3f} | {row['sps']} "
+            f"| `{row.get('best_checkpoint') or row['latest_checkpoint']}` |"
+        )
+    (sweep_dir / "sweep_summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    payload = {
+        "sweep_name": sweep_name,
+        "presets": list(presets),
+        "winner_preset": winner["preset"],
+        "winner_checkpoint": winner.get("best_checkpoint") or winner["latest_checkpoint"],
+        "ranked": ranked,
+    }
+    (sweep_dir / "sweep_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return payload
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -616,6 +773,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--int-coef", type=float, default=0.25, help="Scale on normalised intrinsic reward")
     parser.add_argument("--rnd-weight", type=float, default=0.5, help="Weight on RND error in intrinsic reward")
     parser.add_argument("--forward-weight", type=float, default=0.5, help="Weight on forward error in intrinsic reward")
+
+    # Phase 4 presets & hyperparameter sweeps
+    parser.add_argument(
+        "--preset",
+        choices=tuple(HYPERPARAM_PRESETS.keys()),
+        default=None,
+        help="Apply a tuned hyperparameter preset",
+    )
+    parser.add_argument(
+        "--sweep",
+        nargs="+",
+        choices=tuple(HYPERPARAM_PRESETS.keys()),
+        default=None,
+        help="Run a sequential sweep across these presets and rank winners",
+    )
     return parser
 
 
@@ -650,29 +822,58 @@ def main(argv: list[str] | None = None) -> int:
     )
     if config.mode == "rollout":
         summary = run_phase1_rollout(config)
-    else:
-        ppo_cfg = PPOConfig(
-            rollout_steps=args.rollout_steps,
-            num_minibatches=args.num_minibatches,
-            chunk_len=args.chunk_len,
-            update_epochs=args.update_epochs,
-            lr=args.lr,
-            gamma=args.gamma,
-            gae_lambda=args.gae_lambda,
-            ent_coef=args.ent_coef,
-        )
-        int_cfg = (
-            IntrinsicConfig(
-                int_coef=args.int_coef,
-                rnd_weight=args.rnd_weight,
-                forward_weight=args.forward_weight,
+    elif args.sweep:
+        curr_cfg = None
+        if args.curriculum and (args.stage_min_steps is not None or args.stage_exit_rate is not None):
+            default_curr = CurriculumConfig(replay_mix_prob=args.replay_mix)
+            gates = tuple(
+                StageGate(
+                    stage=g.stage,
+                    min_steps=args.stage_min_steps if args.stage_min_steps is not None else g.min_steps,
+                    max_steps=g.max_steps,
+                    target_exit_rate=(
+                        args.stage_exit_rate if args.stage_exit_rate is not None else g.target_exit_rate
+                    ),
+                )
+                for g in default_curr.gates
             )
-            if args.curiosity
-            else None
+            curr_cfg = CurriculumConfig(replay_mix_prob=args.replay_mix, gates=gates)
+        summary = run_hyperparam_sweep(config, tuple(args.sweep), curriculum_config=curr_cfg)
+    else:
+        preset = get_preset(args.preset) if args.preset else None
+        ppo_cfg = (
+            preset["ppo_config"]
+            if preset is not None
+            else PPOConfig(
+                rollout_steps=args.rollout_steps,
+                num_minibatches=args.num_minibatches,
+                chunk_len=args.chunk_len,
+                update_epochs=args.update_epochs,
+                lr=args.lr,
+                gamma=args.gamma,
+                gae_lambda=args.gae_lambda,
+                ent_coef=args.ent_coef,
+            )
         )
+        reward_cfg = preset["reward_config"] if preset is not None else RewardConfig()
+        int_cfg = (
+            preset["intrinsic_config"]
+            if (preset is not None and args.curiosity)
+            else (
+                IntrinsicConfig(
+                    int_coef=args.int_coef,
+                    rnd_weight=args.rnd_weight,
+                    forward_weight=args.forward_weight,
+                )
+                if args.curiosity
+                else None
+            )
+        )
+        replay_mix = preset["replay_mix"] if preset is not None else args.replay_mix
+        config.replay_mix = replay_mix
         curr_cfg = None
         if args.curriculum:
-            default_curr = CurriculumConfig(replay_mix_prob=args.replay_mix)
+            default_curr = CurriculumConfig(replay_mix_prob=replay_mix)
             if args.stage_min_steps is not None or args.stage_exit_rate is not None:
                 gates = tuple(
                     StageGate(
@@ -685,12 +886,13 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     for g in default_curr.gates
                 )
-                curr_cfg = CurriculumConfig(replay_mix_prob=args.replay_mix, gates=gates)
+                curr_cfg = CurriculumConfig(replay_mix_prob=replay_mix, gates=gates)
             else:
                 curr_cfg = default_curr
         summary = run_ppo_training(
             config,
             ppo_config=ppo_cfg,
+            reward_config=reward_cfg,
             intrinsic_config=int_cfg,
             curriculum_config=curr_cfg,
         )
