@@ -212,3 +212,17 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Curriculum caps are scaled fractions of the run budget (2/3/5/20%); the fixed
   floors were removed because they kept a 160k run out of gauntlet.
 - Pending: 30-minute `run_balanced_30m_v2`; export/eval after it stops.
+
+## Evaluation contract (locked)
+
+- Hidden suite: unseen maps, 4 tiers (Combat, Exploration, Progression,
+  Gauntlet), fixed seeds, tick cap ~2,100-4,200.
+- Score: exit largest + health/time efficiency; keycards, doors, locked doors;
+  unique areas; kills; penalties for damage taken and dying early; tier-weighted.
+- Limits: 60 s init, 10 s reset, 10 s first `act`, 5 s subsequent `act`,
+  ~40 ms/decision budget; crash/timeout => player stands still, penalties apply.
+- Current compliance (`validate.py`): init 6.3 s; p50 6.1 ms, p99 17.4 ms,
+  max 35 ms; ~398 MB VRAM; repo 3.9 MB; 92 tests green.
+- Gaps to keep in mind: training uses `episode_ticks=2100` while hidden tier 4
+  may use 4,200; exit switch is invisible to rays; deterministic argmax can
+  stall; the gated warp must be measured again after activation.

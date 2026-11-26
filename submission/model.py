@@ -362,7 +362,7 @@ class DoomPolicy(nn.Module):
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
         self.warp_gate = nn.Parameter(
-            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), -4.0)
+            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), 0.0)
         )
         self.entity_encoder = EntityEncoder(96)
         self.vitals_encoder = VitalsEncoder(64)

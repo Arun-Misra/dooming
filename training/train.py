@@ -595,6 +595,7 @@ def run_ppo_training(
                     "intrinsic_reward_mean": round(float(rstats.get("int_reward_mean", 0.0)), 5),
                     "intrinsic_return_mean": round(intrinsic_return_mean, 5),
                     "moved_fraction": round(float(rstats.get("moved_fraction", 0.0)), 4),
+                    "attack_frac": round(float(rstats.get("attack_frac", 0.0)), 4),
                     "device": device,
                     **last_losses,
                 }
