@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -15,10 +17,12 @@ from training.doomrl.models import (
     NUM_MACRO_ACTIONS,
     SPATIAL_MEM_CHANNELS,
     SPATIAL_MEM_GRID,
+    CuriosityModule,
     DoomActorCritic,
     EntityEncoder,
     RaySplatGrid,
     RecurrentState,
+    RNDModule,
     macro_to_buttons,
 )
 from training.doomrl.obs import (
@@ -28,9 +32,14 @@ from training.doomrl.obs import (
     NUM_ENTITY_TYPES,
     NUM_RAY_HIT_TYPES,
     NUM_RAYS,
+    OBS_NORM_STATS,
+    RND_FEATURE_DIM,
     VITALS_DIM,
     encode_batch,
     encode_obs,
+    export_norm_stats,
+    flatten_rnd_features,
+    load_norm_stats,
 )
 
 
@@ -256,3 +265,144 @@ def test_actor_critic_act_with_doom_env():
                 break
     finally:
         env.close()
+
+
+def test_encode_with_latent_matches_forward():
+    rng = np.random.default_rng(19)
+    t_len, b_size = 4, 2
+    steps = [encode_batch([_fake_obs(rng) for _ in range(b_size)]) for _ in range(t_len)]
+    seq_obs = {k: torch.stack([s[k] for s in steps], dim=0) for k in steps[0]}
+    done = torch.zeros(t_len, b_size, dtype=torch.bool)
+    done[2, 0] = True
+
+    model = DoomActorCritic(use_depth=False)
+    model.eval()
+    h0 = model.init_hidden(b_size)
+
+    logits_f, val_f, h_f = model(seq_obs, hidden=h0, done=done)
+    logits_l, val_l, h_l, z_seq = model.encode_with_latent(seq_obs, hidden=h0, done=done)
+    assert torch.allclose(logits_f, logits_l)
+    assert torch.allclose(val_f, val_l)
+    assert torch.allclose(h_f.gru, h_l.gru)
+    assert torch.allclose(h_f.spatial, h_l.spatial)
+    assert z_seq.shape == (t_len, b_size, 256)
+
+    step_obs = {k: v[0] for k, v in seq_obs.items()}
+    ls, vs, hs, zs = model.encode_with_latent(step_obs, hidden=h0)
+    assert zs.shape == (b_size, 256)
+    assert torch.allclose(ls, logits_f[0], atol=1e-6)
+    assert torch.allclose(vs, val_f[0], atol=1e-6)
+
+
+def test_rnd_module_target_frozen_and_predictor_trains():
+    rng = np.random.default_rng(23)
+    batch = encode_batch([_fake_obs(rng) for _ in range(8)])
+    assert flatten_rnd_features(batch).shape == (8, RND_FEATURE_DIM)
+
+    rnd = RNDModule()
+    assert all(not p.requires_grad for p in rnd.target.parameters())
+    assert all(p.requires_grad for p in rnd.predictor.parameters())
+
+    opt = torch.optim.Adam(rnd.predictor.parameters(), lr=1e-2)
+    initial_err = float(rnd(batch, update_stats=True).mean().item())
+    assert rnd.obs_rms.count.item() > 1.0
+
+    for _ in range(25):
+        err = rnd(batch, update_stats=False).mean()
+        opt.zero_grad()
+        err.backward()
+        opt.step()
+
+    final_err = float(rnd(batch, update_stats=False).mean().item())
+    assert final_err < initial_err
+
+
+def test_curiosity_module_forward_inverse_and_done_masking():
+    rng = np.random.default_rng(31)
+    t_len, b_size = 4, 3
+    steps = [encode_batch([_fake_obs(rng) for _ in range(b_size)]) for _ in range(t_len + 1)]
+    obs_t = {k: torch.stack([s[k] for s in steps[:-1]], dim=0) for k in steps[0]}
+    z_t = torch.randn(t_len, b_size, 256, requires_grad=True)
+    z_next = torch.randn(t_len, b_size, 256, requires_grad=True)
+    actions = torch.randint(0, NUM_MACRO_ACTIONS, (t_len, b_size))
+    done = torch.zeros(t_len, b_size, dtype=torch.bool)
+    done[1, 2] = True
+    done[3, 0] = True
+
+    curiosity = CuriosityModule()
+    out = curiosity(obs_t, actions, z_t, z_next, done=done)
+    assert out["rnd_error"].shape == (t_len, b_size)
+    assert out["forward_error"].shape == (t_len, b_size)
+    assert out["intrinsic_reward"].shape == (t_len, b_size)
+    assert out["forward_error"][1, 2] == 0.0
+    assert out["forward_error"][3, 0] == 0.0
+    assert torch.isfinite(out["total_loss"])
+
+    out["total_loss"].backward()
+    assert z_t.grad is not None and torch.isfinite(z_t.grad).all()
+    assert z_next.grad is not None and torch.isfinite(z_next.grad).all()
+
+
+def test_obs_norm_stats_export_roundtrip(tmp_path):
+    out_file = export_norm_stats(tmp_path / "norm_stats.json")
+    loaded = load_norm_stats(out_file)
+    assert loaded == OBS_NORM_STATS
+
+
+@pytest.mark.parametrize("use_depth", [False, True])
+def test_submission_model_self_contained_and_exact_export_parity(tmp_path, use_depth: bool):
+    # 1. Verify submission/model.py never imports training/ or doom_env.
+    model_path = Path(__file__).resolve().parents[2] / "submission" / "model.py"
+    tree = ast.parse(model_path.read_text(encoding="utf-8"))
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "training" not in imported
+    assert "doom_env" not in imported
+    assert "vizdoom" not in imported
+
+    # 2. Save a training checkpoint and load it via submission.model.load_policy.
+    from submission.model import DoomPolicy, encode_obs as sub_encode_obs, load_policy
+    from training.doomrl.ppo import PPOConfig, save_checkpoint
+
+    torch.manual_seed(99)
+    train_model = DoomActorCritic(use_depth=use_depth).eval()
+    opt = torch.optim.SGD(train_model.parameters(), lr=1e-3)
+    ckpt_path = save_checkpoint(
+        tmp_path / "ckpt.pt",
+        model=train_model,
+        optimizer=opt,
+        global_step=100,
+        update=2,
+        ppo_config=PPOConfig(),
+    )
+    norm_path = export_norm_stats(tmp_path / "norm.json")
+
+    sub_policy, norm_stats, macro = load_policy(ckpt_path, norm_stats_path=norm_path, device="cpu")
+    assert isinstance(sub_policy, DoomPolicy)
+    assert norm_stats == OBS_NORM_STATS
+    assert np.array_equal(macro, MACRO_ACTIONS)
+
+    rng = np.random.default_rng(77)
+    h_train = train_model.init_hidden(1)
+    h_sub = sub_policy.init_hidden(1)
+    for _ in range(4):
+        raw = _fake_obs(rng)
+        enc_t = encode_obs(raw, include_depth=use_depth)
+        enc_s = sub_encode_obs(raw, include_depth=use_depth, norm_stats=norm_stats)
+        for k in enc_t:
+            assert torch.allclose(enc_t[k], enc_s[k], atol=0.0)
+
+        with torch.no_grad():
+            lt, vt, h_train = train_model(enc_t, hidden=h_train)
+            ls, vs, h_sub = sub_policy(enc_s, hidden=h_sub)
+        assert torch.allclose(lt, ls, atol=1e-6)
+        assert torch.allclose(vt, vs, atol=1e-6)
+        assert torch.allclose(h_train.gru, h_sub.gru, atol=1e-6)
+        assert torch.allclose(h_train.spatial, h_sub.spatial, atol=1e-6)
+
+        btn, _ = sub_policy.act_obs(raw, hidden=None, norm_stats=norm_stats, deterministic=True)
+        assert btn.shape == (9,) and np.isin(btn, (0, 1)).all()

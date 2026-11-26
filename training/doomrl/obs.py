@@ -7,7 +7,9 @@ exported/duplicated into `submission/model.py` so training and evaluation stay i
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -161,3 +163,28 @@ def encode_batch(
     if include_depth:
         batched["depth"] = np.stack([o["depth"] for o in obs_list], axis=0)
     return encode_obs(batched, device=device, include_depth=include_depth)
+
+
+RND_FEATURE_DIM = (1 + NUM_RAY_HIT_TYPES) * NUM_RAYS + VITALS_DIM  # 7 * 64 + 17 = 465
+
+
+def flatten_rnd_features(enc_obs: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Flatten normalised rays and vitals into a (..., 465) vector for RND."""
+    rays = enc_obs["rays"]
+    vitals = enc_obs["vitals"]
+    prefix = vitals.shape[:-1]
+    return torch.cat([rays.reshape(*prefix, -1), vitals], dim=-1)
+
+
+def export_norm_stats(path: str | Path, stats: dict[str, Any] | None = None) -> Path:
+    """Write fixed observation normalisation constants as JSON alongside weights."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = OBS_NORM_STATS if stats is None else stats
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return out_path
+
+
+def load_norm_stats(path: str | Path) -> dict[str, Any]:
+    """Read exported observation normalisation constants from JSON."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))
