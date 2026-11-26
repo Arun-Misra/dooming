@@ -1,9 +1,9 @@
 """Write a vanilla multi-sector PWAD from a layout. No ACS, no engine mods.
 
-Linedef specials used: 1 (door), 26 (blue locked door), 11 (exit switch).
-Textures come from the bundled freedoom2.wad; see `textures.py` (phase 1).
+Linedef specials used: 1 (door), 26/27/28 (blue/yellow/red locked door), 11 (exit switch).
+Textures come from the bundled freedoom2.wad; see `textures.py`.
 
-Phase 1 target API: `write_wad(layout, path, map_name="MAP01") -> Path`.
+Phase 1-2 API: `write_wad(layout, path, map_name="MAP01") -> Path`.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import struct
 from pathlib import Path
 
 from training.mapgen.layout import Layout
+from training.mapgen.textures import KEY_SPECS
 
 # Doom linedef flags
 ML_BLOCKING = 0x0001
@@ -22,6 +23,9 @@ ML_DONTPEGBOTTOM = 0x0010
 SPECIAL_DOOR = 1
 SPECIAL_EXIT_SWITCH = 11
 SPECIAL_DOOR_BLUE = 26
+SPECIAL_DOOR_YELLOW = 27
+SPECIAL_DOOR_RED = 28
+LOCKED_DOOR_SPECIALS = frozenset({SPECIAL_DOOR_BLUE, SPECIAL_DOOR_YELLOW, SPECIAL_DOOR_RED})
 
 # Doom thing flags: appear on skill 1-5 in single-player
 THING_FLAGS_ALL_SKILLS = 0x0007
@@ -80,9 +84,10 @@ def write_wad(layout: Layout, path: str | Path, *, map_name: str = "MAP01") -> P
 
         if back_is_door:
             door = door_by_sector[back_sector]
-            if door.locked == "blue":
-                special = SPECIAL_DOOR_BLUE
-                top_tex = "DOORBLU"
+            if door.locked is not None:
+                key_spec = KEY_SPECS[door.locked]
+                special = key_spec.door_special
+                top_tex = key_spec.door_texture
             else:
                 special = SPECIAL_DOOR
                 top_tex = "BIGDOOR2"
@@ -118,7 +123,6 @@ def write_wad(layout: Layout, path: str | Path, *, map_name: str = "MAP01") -> P
                 add_one_sided(v_nw, v_ne, s, special=sp)
             elif s_n != s:
                 if sectors[s].is_door:
-                    # Put non-door North sector on the front (right) side: v_ne -> v_nw
                     add_two_sided(v_ne, v_nw, front_sector=s_n, back_sector=s)
                 else:
                     add_two_sided(v_nw, v_ne, front_sector=s, back_sector=s_n)
@@ -136,7 +140,6 @@ def write_wad(layout: Layout, path: str | Path, *, map_name: str = "MAP01") -> P
                 add_one_sided(v_sw, v_nw, s, special=sp)
             elif s_w != s:
                 if sectors[s].is_door:
-                    # Put non-door West sector on the front (right) side: v_nw -> v_sw
                     add_two_sided(v_nw, v_sw, front_sector=s_w, back_sector=s)
                 else:
                     add_two_sided(v_sw, v_nw, front_sector=s, back_sector=s_w)
