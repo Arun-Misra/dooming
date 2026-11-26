@@ -88,7 +88,7 @@ class RandomAgent:
 
 
 # --------------------------------------------------------------------- variants
-def variant_factory(spec: str):
+def variant_factory(spec: str, device: str = "cpu"):
     """`random` or `agent:WEIGHTS_DIR` -> factory(observation_space, action_space, seed)."""
     if spec == "random":
         return lambda obs_space, act_space, seed: RandomAgent(act_space, seed)
@@ -101,7 +101,7 @@ def variant_factory(spec: str):
             os.environ["DOOM_AGENT_WEIGHTS"] = str(Path(weights_dir) / "policy.pt")
             from submission.agent import DoomAgent
 
-            return DoomAgent(obs_space, act_space, "cpu")
+            return DoomAgent(obs_space, act_space, device)
 
         return factory
     raise ValueError(f"unknown variant spec {spec!r}; use 'random' or 'agent:WEIGHTS_DIR'")
@@ -146,8 +146,9 @@ def run_episode(env, agent, seed: int) -> dict:
     }
 
 
-def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int]) -> list[EpisodeResult]:
-    factory = variant_factory(spec)
+def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int],
+             device: str = "cpu") -> list[EpisodeResult]:
+    factory = variant_factory(spec, device)
     results: list[EpisodeResult] = []
     for map_spec in specs:
         env = make_env(map_spec.wad, map_spec.map_name, episode_ticks=map_spec.ticks)
@@ -209,6 +210,7 @@ def build_report(results: list[EpisodeResult], args: argparse.Namespace) -> str:
         f"- maps per tier: {args.maps_per_tier}\n"
         f"- seeds: {', '.join(str(s) for s in args.seeds)}\n"
         f"- variants: {variants}\n"
+        f"- device: `{getattr(args, 'device', 'cpu')}`\n"
         f"- ticks per episode: {args.ticks}\n\n"
         f"{summarize(results)}\n\n"
         "> Metrics come from `privileged_state()` and are used for evaluation only.\n"
@@ -242,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
                         metavar="NAME=SPEC", help="repeatable; SPEC is random or agent:WEIGHTS_DIR")
     parser.add_argument("--json", help="write per-episode results here")
     parser.add_argument("--report", help="write the markdown report here")
+    parser.add_argument("--device", default="auto",
+                        help="agent compute device: auto | cpu | cuda | cuda:N")
     args = parser.parse_args(argv)
 
     if args.suite == "generated":
@@ -252,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     variants = [parse_variant(text) for text in (args.variant or ["random"])]
     results: list[EpisodeResult] = []
     for name, spec in variants:
-        results.extend(evaluate(name, spec, specs, args.seeds))
+        results.extend(evaluate(name, spec, specs, args.seeds, device=args.device))
 
     report = build_report(results, args)
     print(report)
