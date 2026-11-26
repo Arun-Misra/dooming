@@ -12,13 +12,21 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 1 — Maps & plumbing
 
 **Log**
--
+- 2026-11-26: Switched to `yash` branch and implemented Phase 1 training plumbing:
+  - `training/doomrl/reward.py`: added `RewardConfig`, `RewardShaper`, `ShapedDoomEnv`, and `SyntheticDoomEnv` / `make_shaped_doom_env` (rewarding exit + health/time bonuses, death penalty, key pickups via `vitals[8:14]`, door opening via explicit counters or `sector_ceiling` delta fallback, unique world-cell exploration, kills, damage dealt/taken, and step penalty).
+  - `training/doomrl/vec.py`: added `DummyVecEnv`, `SubprocessVecEnv`, and `make_vec_env` using `multiprocessing.get_context("spawn")` strictly (no `os.fork`), recursive dict-observation batching, auto-reset preserving `final_observation`/`final_info`, and `RemoteWorkerError` propagation.
+  - `training/train.py`: added cross-platform CLI (`--map`, `--map-dir`, `--num-envs`, `--total-steps`, `--episode-ticks`, `--seed`, `--device`, `--run-dir`, `--render-buffers`, `--dummy-vec`, `--dry-run`), safe `resolve_device()`, and JSONL metrics logging into `training/runs/`.
+  - `training/tests/test_training_phase1.py` & `training/README.md`: added unit/subprocess tests and documented Phase 1 CLI commands.
+  - Note: `env/` (`doom_env`) is missing from the repo checkout (`validate.py` reports `doom_env is not installed`), so live ViZDoom runs are blocked until `env/` is restored.
 
 **Phase report** (at phase end)
-- Done:
+- Done: `training/doomrl/reward.py`, `training/doomrl/vec.py`, `training/train.py`, `training/tests/test_training_phase1.py`, `training/README.md`.
 - Verified by (commands + result):
+  - `python -m pytest training/tests -v` -> 8 passed, 1 skipped (`test_mapgen.py` skipped until Om implements `mapgen`).
+  - `python training/train.py --dry-run --num-envs 2 --total-steps 32 --episode-ticks 40 --run-name smoke_verify` -> exited 0, logged `metrics.jsonl`, 2 episodes completed, 2 exits.
 - Blocked / risks:
-- Carried into phase 2:
+  - `env/` directory (`doom_env`) is not present in the repository (likely excluded because `.gitignore` contains `ENV/` on case-insensitive filesystems), so `uv sync`, `validate.py`, and live `doom_env` testing cannot run locally yet.
+- Carried into phase 2: Wire `train.py` to `ppo.py` + Krish's `obs.py`/`models.py` once `env/` is restored and Phase 2 begins.
 
 ---
 
