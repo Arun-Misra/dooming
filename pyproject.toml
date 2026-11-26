@@ -13,6 +13,15 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8"]
+# Training-only stack (never added to submission/requirements.txt: the official
+# evaluation image already ships torch). Install with: uv sync --group train
+train = ["torch>=2.6"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.uv.sources]
 doom-env = { path = "env", editable = true }
+torch = { index = "pytorch-cu128" }

@@ -100,6 +100,18 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 4 — Release
 
 **Log**
+- 2026-11-26 — **Release blocker fixed: `env/` was never tracked.** The template's
+  stock `.gitignore` contains `ENV/`, which matches `env/` case-insensitively on
+  Windows, so the official `doom_env` package was missing from every commit and a
+  fresh clone could not `uv sync`. Removed that rule (with a comment) and committed
+  the 9 `env/` files.
+- 2026-11-26 — **torch is now a declared dependency.** It was imported by 12
+  modules but absent from `pyproject.toml`. Added
+  `[dependency-groups] train = ["torch>=2.6"]` plus an explicit
+  `pytorch-cu128` index and `[tool.uv.sources] torch = { index = ... }`, so
+  `uv sync --group train` installs the CUDA wheel (not the CPU one) and `uv.lock`
+  pins `torch 2.11.0+cu128` with its CUDA runtime packages. Never added to
+  `submission/requirements.txt` (the evaluation image already ships torch 2.15.0).
 - 2026-11-26 — **Consolidated the inference path.** `submission/agent.py` now loads
   Krish's `submission/model.py` (`load_policy` + `act_obs`) with the training
   checkpoint format (`model_state_dict` / `model_config` / `obs_norm_stats`).

@@ -146,11 +146,12 @@ activemq-data/
 *.sage.py
 
 # Environments
+# NB: do NOT ignore "ENV/" or "env" here. `env/` is the official doom_env package
+# in this repository, and .gitignore matching is case-insensitive on Windows.
 .env
 .envrc
 .venv
 venv/
-ENV/
 env.bak/
 venv.bak/
 
