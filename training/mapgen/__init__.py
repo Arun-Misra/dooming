@@ -1,4 +1,4 @@
-"""Procedural training-map generation (phase 1–2)."""
+"""Procedural training-map generation (phase 1–3)."""
 
 from __future__ import annotations
 
@@ -13,20 +13,26 @@ if TYPE_CHECKING:
         DEFAULT_BATCH_COUNT,
         DEFAULT_EVAL_SEEDS_PER_TIER,
         EVAL_SEED_BASE,
+        FROZEN_SUITE_VERSION,
         HELD_OUT_SEEDS,
         MapRecord,
         generate_batch,
         generate_eval_suite,
+        generate_frozen_suite,
+        verify_manifest,
     )
 
 _BATCH_EXPORTS = {
     "DEFAULT_BATCH_COUNT",
     "DEFAULT_EVAL_SEEDS_PER_TIER",
     "EVAL_SEED_BASE",
+    "FROZEN_SUITE_VERSION",
     "HELD_OUT_SEEDS",
     "MapRecord",
     "generate_batch",
     "generate_eval_suite",
+    "generate_frozen_suite",
+    "verify_manifest",
 }
 
 
@@ -42,13 +48,16 @@ __all__ = [
     "DEFAULT_BATCH_COUNT",
     "DEFAULT_EVAL_SEEDS_PER_TIER",
     "EVAL_SEED_BASE",
+    "FROZEN_SUITE_VERSION",
     "HELD_OUT_SEEDS",
     "Layout",
     "MapRecord",
     "TIERS",
     "generate_batch",
     "generate_eval_suite",
+    "generate_frozen_suite",
     "generate_layout",
     "generate_maze",
+    "verify_manifest",
     "write_wad",
 ]
