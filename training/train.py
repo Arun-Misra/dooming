@@ -837,6 +837,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gamma", type=float, default=0.995, help="Discount factor")
     parser.add_argument("--gae-lambda", type=float, default=0.98, help="GAE lambda")
     parser.add_argument("--ent-coef", type=float, default=0.005, help="Entropy bonus coefficient")
+    parser.add_argument("--exit-potential-scale", type=float, default=0.0,
+                        help="Training-only BFS exit/key potential scale (0 disables)")
 
     # Phase 3 curriculum + curiosity flags
     parser.add_argument("--curriculum", action="store_true", default=False, help="Enable 5-stage tier curriculum")
@@ -935,6 +937,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         reward_cfg = preset["reward_config"] if preset is not None else RewardConfig()
+        if getattr(args, "exit_potential_scale", 0.0) > 0.0:
+            reward_cfg.exit_potential_scale = float(args.exit_potential_scale)
         int_cfg = (
             preset["intrinsic_config"]
             if (preset is not None and args.curiosity)

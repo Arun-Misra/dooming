@@ -260,3 +260,17 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Full test suite: 96 passed.
 - Submission currently holds the maps383 fallback export; validate.py PASS
   (init 6.5 s, p50 6.7 ms, p99 21.4 ms, GPU 171 MB).
+- Frozen-head batch run (40 envs, 500k target): SPS ~360, one exit at 424,448
+  (best.pt); next update collapsed to exit 2.5%, mean length 29, so stopped.
+  Saved `training/runs/screen/headbest` (424,448, 1 exit) for a temp-0.7
+  held-out check against maps383.
+- Temp-0.7 8-episode held-out (2 maps/tier): 64 cells, 48 damage, 0 exits,
+  survives the 525-decision cap on exploration/progression/gauntlet. This is
+  clearly better partial progress than deterministic (33 cells) or temp 1.0
+  (48 cells, 110 damage). Submission default is now stochastic temp 0.7 and
+  validate.py PASS (p99 13.1 ms, GPU 211 MB).
+- Warmup held-out (4 maps, temp 0.7, 2,100 ticks): 25% exits (1/4), 41 cells,
+  only 4 damage, exit share 24%. The small-level exit works.
+- Curriculum scaling run `run_curriculum_scale_ft`: checkpoint copied without
+  `curriculum_state_dict`, `--start-stage 0`, 40 envs, 500 maps; warmup ->
+  combat -> exploration -> progression -> gauntlet. 250k steps, lr 3e-5.
