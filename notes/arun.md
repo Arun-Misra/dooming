@@ -226,3 +226,27 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Gaps to keep in mind: training uses `episode_ticks=2100` while hidden tier 4
   may use 4,200; exit switch is invisible to rays; deterministic argmax can
   stall; the gated warp must be measured again after activation.
+
+## 2026-11-27 — weapon fix + BFS potential shaping
+
+- Fixed close-range weapon reward indices: vitals[4] is bullets, vitals[5] is shells.
+  Shotgun switch reward now requires shells; chaingun requires bullets. Added tests.
+- Added training-only BFS potential shaping over generated map layouts (manifest
+  tier+seed): target nearest unheld key, then exit. Potential is not in the agent
+  observation and is absent from `submission/`.
+- Reward tests: 14 passed.
+- `run_balanced_fixedweapon_ft` (low-LR fine-tune) stopped at 10% exit / mean len 48;
+  it degraded after 404,992. `best.pt` remains the 383,488 maps500 checkpoint.
+- Launched `run_balanced_potential_ft`: resume maps500 `best.pt` (383,488), 24 envs,
+  500 maps, 4,200 ticks, 200k steps, lr 1e-4, potential scale 5.0.
+- Exported maps500 `best.pt` (383,488) as a fallback submission; `validate.py`
+  PASS: init 6.5 s, first act 22 ms, p50 6.7 ms, p99 21.4 ms, peak GPU ~171 MB,
+  repo 3.9 MB. Only warnings: uncommitted weights, CPU pinning/RAM unavailable.
+- Potential run early signal: exit 20-22.5% at 395k-405k, mean length 97-104,
+  `exit_potential` component +2.0 on an exit episode; 500 maps / all tiers.
+- Held-out 2,100-tick check (1 map/tier, seed 0): maps383 0 exits, mean 25
+  cells (combat 37, exploration 16, progression 16, gauntlet 30); pot417 0
+  exits, mean 16 cells (gauntlet only 3). BFS potential reduced exploration and
+  camped at locked doors, so it is disabled for the next run.
+- New run `run_balanced_explore_ft`: resume maps383, 40 envs, 500 maps, 200k
+  steps, lr 5e-5; exploration cap 1.5 -> 5.0 (83 cells) and kill reward 2 -> 3.

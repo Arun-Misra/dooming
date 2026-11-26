@@ -5,15 +5,28 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from training.doomrl.reward import RewardConfig, RewardShaper
+from training.doomrl.reward import RewardConfig, RewardShaper, _field_from_grid
 
 
-def _obs(*, health: float = 100.0, keys: tuple[int, ...] = ()) -> dict:
+def _obs(
+    *,
+    health: float = 100.0,
+    keys: tuple[int, ...] = (),
+    weapon: int = 0,
+    selected_ammo: float = 0.0,
+    bullets: float = 0.0,
+    shells: float = 0.0,
+    close_enemy: bool = False,
+) -> dict:
     vitals = np.zeros(17, dtype=np.float32)
     vitals[0] = health
+    vitals[2] = weapon
+    vitals[3] = selected_ammo
+    vitals[4] = bullets
+    vitals[5] = shells
     for idx in keys:
         vitals[8 + idx] = 1.0
-    return {
+    obs = {
         "rgb": np.zeros((120, 160, 3), dtype=np.uint8),
         "depth": np.zeros((120, 160), dtype=np.uint8),
         "vitals": vitals,
@@ -27,6 +40,10 @@ def _obs(*, health: float = 100.0, keys: tuple[int, ...] = ()) -> dict:
             "mask": np.zeros(32, dtype=np.int8),
         },
     }
+    if close_enemy:
+        obs["rays"]["distance"][0] = 0.1
+        obs["rays"]["hit_type"][0] = 4
+    return obs
 
 
 def _priv(
@@ -199,7 +216,7 @@ def test_exit_dominates_a_full_exploration_sweep():
     explore += final["explore"]
     total += final["total"]
     assert exits / abs(total) >= 0.50
-    assert explore / abs(total) <= 0.15
+    assert explore / abs(total) <= 0.25
 
 
 def test_beeline_exit_share():
@@ -218,6 +235,95 @@ def test_beeline_exit_share():
     exits += final["exit"]
     total += final["total"]
     assert exits / abs(total) >= 0.70
+
+
+def test_weapon_reward_reads_shells_not_bullets():
+    """Pistol at close range is only penalised when shotgun shells are available."""
+    cfg = RewardConfig(
+        weapon_close_reward=0.05,
+        weapon_close_penalty=-0.05,
+        step_penalty=0.0,
+        exploration_reward=0.0,
+    )
+    fire = np.zeros(9, dtype=np.int8)
+    fire[6] = 1
+
+    bullets_only = RewardShaper(cfg)
+    bullets_only.reset(_obs(weapon=1, bullets=50), _priv())
+    _, no_shotgun = bullets_only.step(
+        _obs(weapon=1, bullets=50, close_enemy=True), 0.0, False, False, {}, _priv(), action=fire
+    )
+    assert no_shotgun["weapon"] == pytest.approx(0.0)
+
+    with_shells = RewardShaper(cfg)
+    with_shells.reset(_obs(weapon=1, shells=8), _priv())
+    _, has_shotgun = with_shells.step(
+        _obs(weapon=1, shells=8, close_enemy=True), 0.0, False, False, {}, _priv(), action=fire
+    )
+    assert has_shotgun["weapon"] == pytest.approx(-0.05)
+
+
+def test_weapon_switch_reward_requires_matching_ammo():
+    cfg = RewardConfig(
+        weapon_switch_reward=0.1,
+        weapon_switch_cap=0.3,
+        weapon_close_penalty=-0.05,
+        step_penalty=0.0,
+        exploration_reward=0.0,
+    )
+    select = np.zeros(9, dtype=np.int8)
+    select[8] = 1
+
+    shotgun = RewardShaper(cfg)
+    shotgun.reset(_obs(weapon=1), _priv())
+    _, loaded_shotgun = shotgun.step(
+        _obs(weapon=2, shells=8), 0.0, False, False, {}, _priv(), action=select
+    )
+    assert loaded_shotgun["weapon"] == pytest.approx(0.1)
+
+    empty_shotgun = RewardShaper(cfg)
+    empty_shotgun.reset(_obs(weapon=1), _priv())
+    _, dry_shotgun = empty_shotgun.step(
+        _obs(weapon=2, shells=0, bullets=50), 0.0, False, False, {}, _priv(), action=select
+    )
+    assert dry_shotgun["weapon"] == pytest.approx(0.0)
+
+    chaingun = RewardShaper(cfg)
+    chaingun.reset(_obs(weapon=1), _priv())
+    _, loaded_chaingun = chaingun.step(
+        _obs(weapon=3, bullets=50), 0.0, False, False, {}, _priv(), action=select
+    )
+    assert loaded_chaingun["weapon"] == pytest.approx(0.1)
+
+
+def test_potential_field_is_zero_at_target_and_finite_elsewhere():
+    grid = np.zeros((3, 5), dtype=np.int32)
+    grid[1, 2] = -1
+    field = _field_from_grid(grid, (0, 4), -1)
+    assert field.dist[0, 4] == pytest.approx(0.0)
+    assert np.isfinite(field.dist[2, 0])
+    assert field.dist[2, 0] > field.dist[0, 3]
+
+
+def test_exit_potential_rewards_moving_closer():
+    cfg = RewardConfig(
+        step_penalty=0.0,
+        exploration_reward=0.0,
+        exit_potential_scale=5.0,
+    )
+    shaper = RewardShaper(cfg)
+    field = _field_from_grid(np.zeros((3, 5), dtype=np.int32), (0, 4), -1)
+    shaper.set_potential_fields([field], 96, 3)
+    obs = _obs()
+
+    def priv(col: int) -> dict:
+        return {"x": col * 96 + 48.0, "y": 2 * 96 + 48.0}
+
+    shaper.reset(obs, priv(0))
+    _, closer = shaper.step(obs, 0.0, False, False, {}, priv(1))
+    assert closer["exit_potential"] > 0.0
+    _, farther = shaper.step(obs, 0.0, False, False, {}, priv(0))
+    assert farther["exit_potential"] < 0.0
 
 
 def test_progression_map_reports_locked_doors(tmp_path):
