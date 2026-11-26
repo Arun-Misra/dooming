@@ -18,7 +18,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from training.doomrl.models import MACRO_ACTIONS, DoomActorCritic
+from training.doomrl.models import (
+    MACRO_ACTIONS,
+    SPATIAL_MEM_CHANNELS,
+    SPATIAL_MEM_GRID,
+    DoomActorCritic,
+)
 from training.doomrl.obs import (
     ENTITY_SCALE,
     NUM_RAYS,
@@ -46,7 +51,8 @@ class InferenceWrapper(torch.nn.Module):
         entity_features: torch.Tensor,
         entity_type: torch.Tensor,
         entity_mask: torch.Tensor,
-        hidden: torch.Tensor,
+        gru: torch.Tensor,
+        spatial: torch.Tensor,
     ):
         obs = {
             "rays": rays,
@@ -55,14 +61,14 @@ class InferenceWrapper(torch.nn.Module):
             "entity_type": entity_type,
             "entity_mask": entity_mask,
         }
-        logits, value, next_hidden = self.model(obs, hidden)
-        return logits, value, next_hidden
+        logits, value, state = self.model(obs, (gru, spatial))
+        return logits, value, state.gru, state.spatial
 
 
 def _load_state_dict(path: Path) -> dict[str, torch.Tensor]:
     blob = torch.load(path, map_location="cpu", weights_only=False)
     if isinstance(blob, dict):
-        for key in ("state_dict", "model", "policy"):
+        for key in ("model_state_dict", "state_dict", "model", "policy"):
             if key in blob and isinstance(blob[key], dict):
                 blob = blob[key]
                 break
@@ -97,6 +103,7 @@ def export_policy(
         torch.zeros(1, 32, dtype=torch.int64),
         torch.zeros(1, 32, dtype=torch.bool),
         torch.zeros(1, 1, hidden_dim),
+        torch.zeros(1, SPATIAL_MEM_CHANNELS, SPATIAL_MEM_GRID, SPATIAL_MEM_GRID),
     )
     with torch.no_grad():
         scripted = torch.jit.trace(wrapper, example)
@@ -113,6 +120,8 @@ def export_policy(
         "num_rays": NUM_RAYS,
         "num_ray_hit_types": NUM_RAY_HIT_TYPES,
         "num_entity_types": NUM_ENTITY_TYPES,
+        "spatial_channels": SPATIAL_MEM_CHANNELS,
+        "spatial_grid": SPATIAL_MEM_GRID,
         "norm": OBS_NORM_STATS,
         "source_checkpoint": None if checkpoint is None else str(checkpoint),
         "trained": checkpoint is not None,

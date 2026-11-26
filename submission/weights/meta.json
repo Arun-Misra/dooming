@@ -250,6 +250,8 @@
   "num_rays": 64,
   "num_ray_hit_types": 6,
   "num_entity_types": 12,
+  "spatial_channels": 24,
+  "spatial_grid": 16,
   "norm": {
     "vitals_scale": [
       100.0,
