@@ -39,13 +39,29 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 2 — Map batches & randomisation
 
 **Log**
--
+- Synced `om` onto `origin/dev` (`db16473`, containing all four merged Phase 1 PRs).
+- Expanded domain randomisation in `training/mapgen/textures.py`, `layout.py`, and `wad.py`:
+  - Added `KEY_SPECS` / `pick_key_spec` supporting all 3 keycard colors (`blue`: thing `5` / special `26` / `DOORBLU`, `yellow`: thing `6` / special `27` / `DOORYEL`, `red`: thing `13` / special `28` / `DOORRED`).
+  - Added 6 Freedoom2-verified `Theme` palettes plus per-sector randomized `CEILING_HEIGHTS` (`112`–`160`) and `LIGHT_LEVELS` (`144`–`224`).
+  - Randomized spawn room, spawn cell, spawn orientation, keycard placement within top-distance candidates, and locked exit wing side (`N`/`S`/`E`/`W` via `_attach_locked_wing`) on `progression` and `gauntlet`.
+- Implemented `training/mapgen/batch.py` (`generate_batch`, `generate_eval_suite`, `HELD_OUT_SEEDS`, `MapRecord`, CLI `python -m training.mapgen.batch`):
+  - Generates 500-map training batches (`100` per tier) with `manifest.json` using `spawn` multiprocessing workers when `workers > 1` (Windows/macOS/Linux safe).
+  - Defines fixed held-out `HELD_OUT_SEEDS` starting at `EVAL_SEED_BASE = 1_000_000` and rejects colliding training seeds.
+- Updated `training/mapgen/__init__.py` with lazy PEP 562 `__getattr__` exports for `batch` symbols so `python -m training.mapgen.batch` runs without `runpy` warnings.
+- Audited `training/` for platform hazards (`os.fork`, `/proc/`, `sched_setaffinity`, `resource`): zero code hazards found; `training/train.py --dry-run` (`SubprocessVecEnv` via `spawn`) passed on macOS (`arm64`, `1480.9 sps`).
+- Expanded `training/tests/test_mapgen.py` with tests for all 3 key colors, 4-direction locked wings, theme/lighting/ceiling variation, multiprocessing batch generation, and held-out seed disjointness.
 
 **Phase report**
-- Done:
+- Done: 500-map batch generator + `manifest.json`, held-out evaluation seed suite (`HELD_OUT_SEEDS`), full domain randomisation (themes, lighting, ceilings, spawns, 3 keycard colors, 4-side locked wings), and macOS/cross-platform verification of training entry points.
 - Verified by:
+  - All `training/tests/test_mapgen.py` direct tests (`test_maze_generate_deterministic_and_bounded`, 25 `test_all_tiers_generate_valid_solvable_layouts` cases, 5 `test_write_wad_binary_structure` cases, `test_domain_randomisation_keys_wings_and_themes`, `test_batch_and_held_out_eval_suite`) passed via `python3`.
+  - `python3 -m training.mapgen.batch --out-dir training/maps/train --count 500 --workers 4`: 500 maps (`100`/tier, max `13` sectors) + `manifest.json` in `0.81s`, zero warnings.
+  - `python3 -m training.mapgen.batch --eval-suite --out-dir training/maps/eval --seeds-per-tier 10`: 50 held-out maps (`10`/tier) + `manifest.json` in `0.30s`, zero warnings.
+  - `training.train.discover_maps` discovered `500` train WADs and `50` eval WADs; `python3 training/train.py --dry-run --num-envs 2 --total-steps 32 --episode-ticks 40` exited `0` on macOS.
 - Blocked / risks:
+  - `env/` (`doom-env`) is still missing from the repository checkout on GitHub (`git ls-files` has no `env/` files), and `uv`/`pytest`/`vizdoom` are not installed locally, so live `doom_env` loading (`test_tier3_map_loads_and_exposes_semantics`) and `validate.py` remain unrun locally.
 - Carried into phase 3:
+  - Tier-4 `gauntlet` enhancements (ambushes, multi-lock progression, scarce resources), generation perf check, and map-suite freeze.
 
 ---
 
