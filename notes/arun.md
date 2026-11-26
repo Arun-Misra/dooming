@@ -300,3 +300,17 @@ session, and complete the phase report before opening the phase PR to `dev`.
   and training/reports/bc_combat.gif (BC agent exits a training combat map).
 - Collecting exploration/progression/gauntlet successful trajectories with
   key-aware multi-key BFS targeting.
+## Late experiments (2026-11-27)
+- Full-model online BC on 50 combat maps: 48/50 training exits, CE 0.012, but
+  held-out combat 0/4 (64 cells, 4.2 kills, 0 damage) -> severe train-map
+  memorisation / covariate shift.
+- DAgger combat (47k student-state labels): 0/4 held-out exits, 58 cells.
+- Joint MLP all-tier head (52,890 samples, CE 0.455): 0/4 exits all tiers,
+  55-58 cells. Exploration-only head: 0/4, 62 cells.
+- Best held-out exit policy remains `bc_combat` (1/4 combat exits, 26 cells,
+  2.2 kills); submission still points at it. validate.py PASS after mlp_head
+  support: init 4.2 s, p99 8.5 ms, GPU 189 MB.
+- Research finding: privileged BFS teacher is globally observable while the
+  student is local; BC overfits. Highest-value next fixes: per-tier heads with
+  a learned tier gate, global/self-built map channel, subgoal auxiliaries,
+  expert-takeover DAgger. Arnold 2017 RGB CNN warm-start is being validated.

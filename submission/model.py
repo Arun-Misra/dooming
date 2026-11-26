@@ -382,6 +382,12 @@ class DoomPolicy(nn.Module):
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.policy_head = nn.Linear(hidden_dim, num_actions)
         self.value_head = nn.Linear(hidden_dim, 1)
+        self.mlp_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, num_actions),
+        )
+        self.use_mlp_head = False
 
     def init_hidden(self, batch_size: int = 1, device: torch.device | str | None = None) -> RecurrentState:
         return RecurrentState(
@@ -448,7 +454,8 @@ class DoomPolicy(nn.Module):
         z_fused = self.fusion(torch.cat(parts, dim=-1))
         gru_out, next_gru = self.gru(z_fused.unsqueeze(0), h_gru)
         h = gru_out.squeeze(0)
-        return self.policy_head(h), self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial)
+        logits = self.mlp_head(h) if self.use_mlp_head else self.policy_head(h)
+        return logits, self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial)
 
     @torch.no_grad()
     def act_obs(
@@ -510,6 +517,8 @@ def load_policy(
         hidden_dim=int(cfg.get("hidden_dim", 256)),
         num_actions=int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
     ).to(device)
+    if isinstance(blob, dict):
+        policy.use_mlp_head = bool(blob.get("use_mlp_head", False))
     current = policy.state_dict()
     missing: list[str] = []
     for key, value in state_dict.items():
