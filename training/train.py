@@ -1,4 +1,4 @@
-"""Training CLI entry point for DOOM RL (Phase 1 plumbing -> Phase 2/3 PPO).
+"""Training CLI entry point for DOOM RL (Phase 1 rollout + Phase 2 recurrent PPO).
 
 Cross-platform (Windows/macOS/Linux): uses ``pathlib``, ``spawn`` subprocess
 workers, and runtime device detection (no unconditional CUDA).
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -16,11 +17,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from training.doomrl.models import DoomActorCritic
+from training.doomrl.ppo import PPOConfig, RecurrentPPO, RolloutBuffer, load_checkpoint, save_checkpoint
 from training.doomrl.reward import (
     RewardConfig,
     ShapedDoomEnv,
@@ -28,10 +32,13 @@ from training.doomrl.reward import (
     make_shaped_doom_env,
 )
 from training.doomrl.vec import make_vec_env
+from training.mapgen.layout import TIERS, generate_layout
+from training.mapgen.wad import write_wad
 
 TICKS_PER_STEP = 4
 DEFAULT_MAP = REPO_ROOT / "maps" / "two_rooms.wad"
 DEFAULT_RUN_DIR = REPO_ROOT / "training" / "runs"
+DEFAULT_MAP_OUT_DIR = REPO_ROOT / "training" / "maps"
 
 __all__ = [
     "ShapedDoomEnv",
@@ -39,51 +46,68 @@ __all__ = [
     "TrainConfig",
     "build_parser",
     "discover_maps",
+    "generate_training_maps",
     "main",
     "resolve_device",
     "run_phase1_rollout",
+    "run_ppo_training",
 ]
 
 
 @dataclass(slots=True)
 class TrainConfig:
-    """Configuration for training and Phase 1 rollout plumbing."""
+    """Configuration for rollout plumbing and Phase 2 recurrent PPO training."""
 
+    mode: str = "ppo"
     map_path: Path = DEFAULT_MAP
     map_name: str = "MAP01"
     map_dir: Path | None = None
+    tiers: tuple[str, ...] = ()
+    num_maps: int = 16
     num_envs: int = 8
-    total_steps: int = 1024
+    total_steps: int = 50_000
     episode_ticks: int = 2100
     seed: int = 0
     device: str = "auto"
     run_dir: Path = DEFAULT_RUN_DIR
     run_name: str | None = None
     render_buffers: bool = False
+    use_depth: bool = False
     dummy_vec: bool = False
     dry_run: bool = False
     log_interval: int = 256
+    save_interval: int = 10
+    resume: Path | None = None
 
 
 def resolve_device(requested: str = "auto") -> str:
-    """Select ``cuda`` or ``cpu`` safely without assuming CUDA availability."""
+    """Select ``cuda`` or ``cpu`` safely, verifying kernel compatibility on ``auto``."""
     req = requested.lower()
     if req not in {"auto", "cpu", "cuda"}:
         raise ValueError(f"Unsupported device {requested!r}; expected 'auto', 'cpu', or 'cuda'")
     if req == "cpu":
         return "cpu"
 
-    has_cuda = False
+    has_cuda = bool(torch.cuda.is_available())
+    if not has_cuda:
+        if req == "cuda":
+            raise RuntimeError("CUDA requested via --device cuda, but no CUDA device is available")
+        return "cpu"
+
     try:
-        import torch
+        # Probe a small GRU on CUDA so incompatible GPU architectures (e.g. sm_120 on cu126)
+        # fall back cleanly to CPU when --device auto is selected.
+        probe = torch.nn.GRU(4, 4).to("cuda")
+        x = torch.zeros(1, 1, 4, device="cuda")
+        probe(x)
+        return "cuda"
+    except Exception as exc:
+        if req == "cuda":
+            raise RuntimeError(f"CUDA requested via --device cuda, but CUDA probe failed: {exc}") from exc
+        import warnings
 
-        has_cuda = bool(torch.cuda.is_available())
-    except ImportError:
-        has_cuda = False
-
-    if req == "cuda" and not has_cuda:
-        raise RuntimeError("CUDA requested via --device cuda, but no CUDA device is available")
-    return "cuda" if has_cuda else "cpu"
+        warnings.warn(f"CUDA unusable ({exc}); falling back to CPU.", RuntimeWarning, stacklevel=2)
+        return "cpu"
 
 
 def discover_maps(map_path: Path, map_dir: Path | None) -> list[Path]:
@@ -103,6 +127,63 @@ def discover_maps(map_path: Path, map_dir: Path | None) -> list[Path]:
     return [resolved_map]
 
 
+def generate_training_maps(
+    tiers: tuple[str, ...],
+    num_maps: int,
+    out_dir: Path,
+    *,
+    seed: int = 0,
+    map_name: str = "MAP01",
+) -> list[Path]:
+    """Generate procedural WADs across ``tiers`` using ``training.mapgen``."""
+    if num_maps < 1:
+        raise ValueError("num_maps must be >= 1")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    for idx in range(num_maps):
+        tier = tiers[idx % len(tiers)]
+        map_seed = seed * 10_000 + idx
+        layout = generate_layout(tier, seed=map_seed)
+        wad_path = out_dir / f"{tier}_{idx:03d}_s{map_seed}.wad"
+        write_wad(layout, wad_path, map_name=map_name)
+        paths.append(wad_path)
+    return paths
+
+
+def _resolve_maps(config: TrainConfig, run_name: str) -> list[Path]:
+    if config.dry_run:
+        return [config.map_path]
+    if config.tiers:
+        return generate_training_maps(
+            config.tiers,
+            config.num_maps,
+            DEFAULT_MAP_OUT_DIR / run_name,
+            seed=config.seed,
+            map_name=config.map_name,
+        )
+    return discover_maps(config.map_path, config.map_dir)
+
+
+def _make_env_fns(
+    config: TrainConfig,
+    maps: list[Path],
+    reward_cfg: RewardConfig,
+) -> list[partial]:
+    render_buffers = config.render_buffers or config.use_depth
+    return [
+        partial(
+            make_shaped_doom_env,
+            wad_path=str(maps[i % len(maps)]),
+            map_name=config.map_name,
+            episode_ticks=config.episode_ticks,
+            render_buffers=render_buffers,
+            dry_run=config.dry_run,
+            reward_config=reward_cfg,
+        )
+        for i in range(config.num_envs)
+    ]
+
+
 def run_phase1_rollout(
     config: TrainConfig,
     reward_config: RewardConfig | None = None,
@@ -110,30 +191,17 @@ def run_phase1_rollout(
     """Run Phase 1 vectorized rollout + reward shaping smoke loop and log metrics."""
     device = resolve_device(config.device)
     reward_cfg = reward_config or RewardConfig()
-    maps = [config.map_path] if config.dry_run else discover_maps(config.map_path, config.map_dir)
-
     run_name = config.run_name or time.strftime("phase1_%Y%m%d_%H%M%S")
+    maps = _resolve_maps(config, run_name)
+
     out_dir = (
         config.run_dir if config.run_dir.is_absolute() else (REPO_ROOT / config.run_dir)
     ) / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
 
-    env_fns = [
-        partial(
-            make_shaped_doom_env,
-            wad_path=str(maps[i % len(maps)]),
-            map_name=config.map_name,
-            episode_ticks=config.episode_ticks,
-            render_buffers=config.render_buffers,
-            dry_run=config.dry_run,
-            reward_config=reward_cfg,
-        )
-        for i in range(config.num_envs)
-    ]
-
     rng = np.random.default_rng(config.seed)
-    vec = make_vec_env(env_fns, subprocess=not config.dummy_vec)
+    vec = make_vec_env(_make_env_fns(config, maps, reward_cfg), subprocess=not config.dummy_vec)
     start_time = time.perf_counter()
 
     ep_returns = np.zeros(config.num_envs, dtype=np.float64)
@@ -194,46 +262,217 @@ def run_phase1_rollout(
     }
 
 
+def run_ppo_training(
+    config: TrainConfig,
+    ppo_config: PPOConfig | None = None,
+    reward_config: RewardConfig | None = None,
+) -> dict[str, Any]:
+    """Train ``DoomActorCritic`` with recurrent PPO + GAE and save checkpoints."""
+    device = resolve_device(config.device)
+    ppo_cfg = ppo_config or PPOConfig()
+    reward_cfg = reward_config or RewardConfig()
+    run_name = config.run_name or time.strftime("ppo_%Y%m%d_%H%M%S")
+    maps = _resolve_maps(config, run_name)
+
+    torch.manual_seed(config.seed)
+    np.random.seed(config.seed)
+
+    out_dir = (
+        config.run_dir if config.run_dir.is_absolute() else (REPO_ROOT / config.run_dir)
+    ) / run_name
+    ckpt_dir = out_dir / "checkpoints"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "metrics.jsonl"
+
+    model = DoomActorCritic(use_depth=config.use_depth)
+    trainer = RecurrentPPO(model, ppo_cfg, device=device)
+
+    start_step = 0
+    start_update = 0
+    if config.resume is not None:
+        ckpt = load_checkpoint(config.resume, model, trainer.optimizer, device=device)
+        start_step = int(ckpt.get("global_step", 0))
+        start_update = int(ckpt.get("update", 0))
+
+    steps_per_update = ppo_cfg.rollout_steps * config.num_envs
+    remaining_steps = max(1, config.total_steps - start_step)
+    num_updates = max(1, math.ceil(remaining_steps / steps_per_update))
+    total_target_updates = start_update + num_updates
+
+    buffer = RolloutBuffer(
+        ppo_cfg.rollout_steps,
+        config.num_envs,
+        model.hidden_dim,
+        use_depth=config.use_depth,
+    )
+    vec = make_vec_env(_make_env_fns(config, maps, reward_cfg), subprocess=not config.dummy_vec)
+
+    start_time = time.perf_counter()
+    global_step = start_step
+    recent_returns: list[float] = []
+    recent_lengths: list[int] = []
+    total_episodes = 0
+    total_exits = 0
+    total_deaths = 0
+    best_mean_return = float("-inf")
+    last_losses: dict[str, float] = {}
+    latest_ckpt = ckpt_dir / "latest.pt"
+    best_ckpt = ckpt_dir / "best.pt"
+
+    try:
+        obs, _ = vec.reset(seed=config.seed)
+        hidden = model.init_hidden(config.num_envs, device=device)
+        episode_start = torch.ones(config.num_envs, dtype=torch.bool, device=device)
+
+        log_mode = "a" if (config.resume is not None and metrics_path.exists()) else "w"
+        with metrics_path.open(log_mode, encoding="utf-8") as log_f:
+            for u in range(1, num_updates + 1):
+                update_idx = start_update + u
+                obs, hidden, episode_start, rstats = trainer.collect_rollout(
+                    vec, obs, hidden, episode_start, buffer
+                )
+                global_step += steps_per_update
+
+                progress = (update_idx - 1) / max(1, total_target_updates)
+                last_losses = trainer.update(
+                    buffer, obs, hidden, episode_start, progress=progress
+                )
+
+                ep_rets = rstats["completed_returns"]
+                ep_lens = rstats["completed_lengths"]
+                recent_returns.extend(ep_rets)
+                recent_lengths.extend(ep_lens)
+                if len(recent_returns) > 50:
+                    recent_returns = recent_returns[-50:]
+                    recent_lengths = recent_lengths[-50:]
+
+                total_episodes += len(ep_rets)
+                total_exits += int(rstats["exits"])
+                total_deaths += int(rstats["deaths"])
+
+                mean_ret = float(np.mean(recent_returns)) if recent_returns else 0.0
+                mean_len = float(np.mean(recent_lengths)) if recent_lengths else 0.0
+                elapsed = max(1e-6, time.perf_counter() - start_time)
+
+                rec = {
+                    "update": update_idx,
+                    "steps": global_step,
+                    "episodes": total_episodes,
+                    "exits": total_exits,
+                    "deaths": total_deaths,
+                    "mean_return": mean_ret,
+                    "mean_length": mean_len,
+                    "sps": round((global_step - start_step) / elapsed, 1),
+                    "device": device,
+                    **last_losses,
+                }
+                log_f.write(json.dumps(rec) + "\n")
+                log_f.flush()
+
+                should_save = (update_idx % max(1, config.save_interval) == 0) or (u == num_updates)
+                if should_save:
+                    save_checkpoint(
+                        latest_ckpt,
+                        model=model,
+                        optimizer=trainer.optimizer,
+                        global_step=global_step,
+                        update=update_idx,
+                        ppo_config=ppo_cfg,
+                        extra={"mean_return": mean_ret, "exits": total_exits},
+                    )
+                    save_checkpoint(
+                        ckpt_dir / f"ckpt_{global_step}.pt",
+                        model=model,
+                        optimizer=trainer.optimizer,
+                        global_step=global_step,
+                        update=update_idx,
+                        ppo_config=ppo_cfg,
+                        extra={"mean_return": mean_ret, "exits": total_exits},
+                    )
+                if recent_returns and mean_ret >= best_mean_return:
+                    best_mean_return = mean_ret
+                    save_checkpoint(
+                        best_ckpt,
+                        model=model,
+                        optimizer=trainer.optimizer,
+                        global_step=global_step,
+                        update=update_idx,
+                        ppo_config=ppo_cfg,
+                        extra={"mean_return": mean_ret, "exits": total_exits},
+                    )
+    finally:
+        vec.close()
+
+    elapsed = max(1e-6, time.perf_counter() - start_time)
+    return {
+        "mode": "ppo",
+        "device": device,
+        "num_envs": config.num_envs,
+        "updates": total_target_updates,
+        "total_steps": global_step,
+        "episodes_completed": total_episodes,
+        "exits": total_exits,
+        "deaths": total_deaths,
+        "mean_return": float(np.mean(recent_returns)) if recent_returns else 0.0,
+        "sps": round((global_step - start_step) / elapsed, 1),
+        "metrics_path": str(metrics_path),
+        "latest_checkpoint": str(latest_ckpt),
+        "best_checkpoint": str(best_ckpt) if best_ckpt.exists() else None,
+        **last_losses,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="DOOM RL training CLI (Phase 1 plumbing)")
+    parser = argparse.ArgumentParser(description="DOOM RL training CLI (Phase 1 rollout + Phase 2 PPO)")
+    parser.add_argument("--mode", default="ppo", choices=("ppo", "rollout"), help="Training mode")
     parser.add_argument("--map", type=Path, default=DEFAULT_MAP, help="Path to training .wad file")
     parser.add_argument("--map-name", default="MAP01", help="Map lump name inside the WAD")
     parser.add_argument("--map-dir", type=Path, default=None, help="Directory of .wad maps to cycle across envs")
+    parser.add_argument(
+        "--tiers",
+        nargs="+",
+        choices=TIERS,
+        default=None,
+        help="Generate procedural maps for these tiers into training/maps/<run_name>",
+    )
+    parser.add_argument("--num-maps", type=int, default=16, help="Number of generated maps when --tiers is set")
     parser.add_argument("--num-envs", type=int, default=8, help="Number of vectorized environments")
-    parser.add_argument("--total-steps", type=int, default=1024, help="Total environment steps to execute")
+    parser.add_argument("--total-steps", type=int, default=50_000, help="Total environment steps")
     parser.add_argument("--episode-ticks", type=int, default=2100, help="ViZDoom tick cap per episode")
     parser.add_argument("--seed", type=int, default=0, help="Base RNG seed")
     parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"), help="Compute device")
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR, help="Output directory for logs")
     parser.add_argument("--run-name", default=None, help="Optional run subdirectory name")
-    parser.add_argument(
-        "--render-buffers",
-        action="store_true",
-        default=False,
-        help="Enable RGB/depth rendering in doom_env (disabled by default for speed)",
-    )
-    parser.add_argument(
-        "--dummy-vec",
-        action="store_true",
-        default=False,
-        help="Use in-process DummyVecEnv instead of spawn SubprocessVecEnv",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        default=False,
-        help="Run with synthetic contract-matching envs (does not require doom_env/vizdoom)",
-    )
-    parser.add_argument("--log-interval", type=int, default=256, help="Steps between metric log entries")
+    parser.add_argument("--render-buffers", action="store_true", default=False, help="Enable RGB/depth rendering")
+    parser.add_argument("--use-depth", action="store_true", default=False, help="Enable DepthEncoder in DoomActorCritic")
+    parser.add_argument("--dummy-vec", action="store_true", default=False, help="Use in-process DummyVecEnv")
+    parser.add_argument("--dry-run", action="store_true", default=False, help="Use synthetic env without doom_env")
+    parser.add_argument("--log-interval", type=int, default=256, help="Steps between rollout mode log entries")
+    parser.add_argument("--save-interval", type=int, default=10, help="PPO updates between checkpoints")
+    parser.add_argument("--resume", type=Path, default=None, help="Path to checkpoint .pt to resume from")
+
+    # PPO hyperparameters
+    parser.add_argument("--rollout-steps", type=int, default=128, help="Steps per env per PPO update")
+    parser.add_argument("--num-minibatches", type=int, default=4, help="Number of env minibatches per epoch")
+    parser.add_argument("--chunk-len", type=int, default=32, help="Truncated BPTT sequence chunk length")
+    parser.add_argument("--update-epochs", type=int, default=4, help="PPO epochs per rollout")
+    parser.add_argument("--lr", type=float, default=3e-4, help="Adam learning rate")
+    parser.add_argument("--gamma", type=float, default=0.99, help="Discount factor")
+    parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
+    parser.add_argument("--ent-coef", type=float, default=0.02, help="Entropy bonus coefficient")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config = TrainConfig(
+        mode=args.mode,
         map_path=args.map,
         map_name=args.map_name,
         map_dir=args.map_dir,
+        tiers=tuple(args.tiers) if args.tiers else (),
+        num_maps=args.num_maps,
         num_envs=args.num_envs,
         total_steps=args.total_steps,
         episode_ticks=args.episode_ticks,
@@ -242,11 +481,27 @@ def main(argv: list[str] | None = None) -> int:
         run_dir=args.run_dir,
         run_name=args.run_name,
         render_buffers=args.render_buffers,
+        use_depth=args.use_depth,
         dummy_vec=args.dummy_vec,
         dry_run=args.dry_run,
         log_interval=args.log_interval,
+        save_interval=args.save_interval,
+        resume=args.resume,
     )
-    summary = run_phase1_rollout(config)
+    if config.mode == "rollout":
+        summary = run_phase1_rollout(config)
+    else:
+        ppo_cfg = PPOConfig(
+            rollout_steps=args.rollout_steps,
+            num_minibatches=args.num_minibatches,
+            chunk_len=args.chunk_len,
+            update_epochs=args.update_epochs,
+            lr=args.lr,
+            gamma=args.gamma,
+            gae_lambda=args.gae_lambda,
+            ent_coef=args.ent_coef,
+        )
+        summary = run_ppo_training(config, ppo_config=ppo_cfg)
     print(json.dumps(summary, indent=2))
     return 0
 
