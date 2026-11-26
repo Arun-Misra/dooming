@@ -326,3 +326,13 @@ session, and complete the phase report before opening the phase PR to `dev`.
   Do not replace the 23-action policy or import manual-control rules.
 - 4,200-tick held-out checks for tiers 2-4 are running; this matters because
   2,100 ticks may be shorter than the gauntlet cap.
+## Final representation attempt (2026-11-27)
+- Added RGB adapter/head support (60x80x3, zero-gate default off) to submission
+  model + agent warm-up; 39K-param-style CNN; no Arnold weights shipped.
+- Collected 3,638 successful RGB transitions across combat/exploration/
+  progression; RGB head CE 0.838. Held-out: combat 0/4 exits (52 cells, 3.5
+  kills), exploration 0/4 (47 cells). No tier 2-4 exit lift.
+- validate.py PASS after RGB modules: init 4.8 s, p99 7.3 ms, GPU ~9 MB above
+  baseline. Submission remains BC-combat, temp 0.7.
+- Conclusion: held-out exit failure is the global-map/partial-observability
+  gap; RGB alone with 3.6k samples does not solve it.

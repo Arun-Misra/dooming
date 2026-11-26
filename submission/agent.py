@@ -107,6 +107,8 @@ class DoomAgent:
     def _warm_up(self) -> None:
         """One dummy decision so the first scored `act()` is not the slow path."""
         dummy = {
+            "rgb": np.zeros((120, 160, 3), np.uint8),
+            "depth": np.zeros((120, 160), np.uint8),
             "rays": {
                 "distance": np.zeros(64, np.float32),
                 "hit_type": np.zeros(64, np.int64),

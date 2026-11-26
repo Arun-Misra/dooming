@@ -165,6 +165,15 @@ def encode_obs(
         if depth.ndim == 3:
             depth = depth.unsqueeze(1)
         out["depth"] = torch.clamp(depth / float(stats["depth_scale"]), 0.0, 1.0)
+    if "rgb" in obs:
+        rgb = _to_tensor(obs["rgb"], torch.float32, vitals.device)
+        if rgb.ndim == 3:
+            rgb = rgb.unsqueeze(0)
+        if rgb.ndim == 4 and rgb.shape[-1] == 3:
+            rgb = rgb.permute(0, 3, 1, 2)
+        if tuple(rgb.shape[-2:]) != (60, 80):
+            rgb = F.interpolate(rgb, size=(60, 80), mode="area")
+        out["rgb"] = torch.clamp(rgb / 255.0, 0.0, 1.0)
     return out
 
 
@@ -388,6 +397,24 @@ class DoomPolicy(nn.Module):
             nn.Linear(hidden_dim, num_actions),
         )
         self.use_mlp_head = False
+        self.rgb_encoder = nn.Sequential(
+            nn.Conv2d(3, 32, 5, stride=2, padding=2),
+            nn.ReLU(),
+            nn.Conv2d(32, 64, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(64, 64, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(64, 64),
+            nn.ReLU(),
+        )
+        self.rgb_head = nn.Sequential(
+            nn.Linear(hidden_dim + 64, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_actions),
+        )
+        self.use_rgb = False
 
     def init_hidden(self, batch_size: int = 1, device: torch.device | str | None = None) -> RecurrentState:
         return RecurrentState(
@@ -454,7 +481,11 @@ class DoomPolicy(nn.Module):
         z_fused = self.fusion(torch.cat(parts, dim=-1))
         gru_out, next_gru = self.gru(z_fused.unsqueeze(0), h_gru)
         h = gru_out.squeeze(0)
-        logits = self.mlp_head(h) if self.use_mlp_head else self.policy_head(h)
+        if self.use_rgb and "rgb" in obs:
+            rgb_feat = self.rgb_encoder(obs["rgb"])
+            logits = self.rgb_head(torch.cat([h, rgb_feat], dim=-1))
+        else:
+            logits = self.mlp_head(h) if self.use_mlp_head else self.policy_head(h)
         return logits, self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial)
 
     @torch.no_grad()
@@ -519,6 +550,7 @@ def load_policy(
     ).to(device)
     if isinstance(blob, dict):
         policy.use_mlp_head = bool(blob.get("use_mlp_head", False))
+        policy.use_rgb = bool(blob.get("use_rgb", False))
     current = policy.state_dict()
     missing: list[str] = []
     for key, value in state_dict.items():

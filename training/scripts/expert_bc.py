@@ -232,7 +232,8 @@ def _load_model(path: str, device: torch.device) -> DoomActorCritic:
 
 
 def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
-            max_maps: int = 0, start_index: int = 0, device: str = "cuda") -> dict:
+            max_maps: int = 0, start_index: int = 0, use_rgb: bool = False,
+            device: str = "cuda") -> dict:
     from doom_env import make_env
 
     dev = torch.device(device)
@@ -251,16 +252,18 @@ def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
 
     X: list[np.ndarray] = []
     y: list[int] = []
+    R: list[np.ndarray] = []
     exits = 0
     try:
         for i, path in enumerate(maps):
             layout = _load_layout(str(path))
-            env = make_env(str(path), "MAP01", episode_ticks=ticks, render_buffers=False)
+            env = make_env(str(path), "MAP01", episode_ticks=ticks, render_buffers=use_rgb)
             obs, _ = env.reset(seed=0)
             hidden = model.init_hidden(1, device=dev)
             prev = np.zeros(9, dtype=np.float32)
             ep_X: list[np.ndarray] = []
             ep_y: list[int] = []
+            ep_R: list[np.ndarray] = []
             outcome = "tick"
             try:
                 while True:
@@ -272,6 +275,8 @@ def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                         _, _, hidden = model(enc, hidden, prev_buttons=prev_t)
                     ep_X.append(captured["h"].squeeze(0).float().cpu().numpy())
                     ep_y.append(action)
+                    if use_rgb:
+                        ep_R.append(np.asarray(obs["rgb"])[::2, ::2].copy())
                     buttons = macro_to_buttons(action)
                     prev = buttons.astype(np.float32)
                     obs, _, term, trunc, _ = env.step(buttons)
@@ -287,6 +292,8 @@ def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                 exits += 1
                 X.extend(ep_X)
                 y.extend(ep_y)
+                if use_rgb:
+                    R.extend(ep_R)
             if (i + 1) % 10 == 0 or i == 0:
                 print(f"{i + 1}/{len(maps)} {path.name} {outcome} samples={len(X)}", flush=True)
     finally:
@@ -296,7 +303,10 @@ def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
     out.parent.mkdir(parents=True, exist_ok=True)
     arr_X = np.asarray(X, dtype=np.float32)
     arr_y = np.asarray(y, dtype=np.int64)
-    np.savez_compressed(out, X=arr_X, y=arr_y)
+    if use_rgb:
+        np.savez_compressed(out, X=arr_X, y=arr_y, R=np.asarray(R, dtype=np.uint8))
+    else:
+        np.savez_compressed(out, X=arr_X, y=arr_y)
     summary = {"maps": len(maps), "exits": exits, "samples": int(len(y)), "out": str(out)}
     print(json.dumps(summary), flush=True)
     return summary
@@ -354,6 +364,72 @@ def train_bc(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_mlp_head": bool(use_mlp),
+    }
+    torch.save(payload, out / "policy.pt")
+    summary = {"samples": int(X.shape[0]), "epochs": epochs, "ce": last, "out": str(out / "policy.pt")}
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
+              lr: float = 5e-4, device: str = "cuda") -> dict:
+    """Train an RGB adapter + fused head on collected [h, rgb] samples."""
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("submission_model", root / "submission" / "model.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("submission/model.py missing")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dev = torch.device(device)
+    ckpt = torch.load(base, map_location="cpu", weights_only=False)
+    policy = mod.DoomPolicy()
+    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    policy.to(dev)
+    for param in policy.parameters():
+        param.requires_grad_(False)
+    for param in policy.rgb_encoder.parameters():
+        param.requires_grad_(True)
+    for param in policy.rgb_head.parameters():
+        param.requires_grad_(True)
+    data = np.load(data_path)
+    X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
+    R = torch.as_tensor(data["R"], dtype=torch.uint8, device=dev)
+    y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
+    opt = torch.optim.Adam(
+        list(policy.rgb_encoder.parameters()) + list(policy.rgb_head.parameters()), lr=lr
+    )
+    counts = torch.bincount(y, minlength=len(MACRO_ACTION_NAMES)).float().clamp(min=1.0)
+    weights = (counts.sum() / counts).clamp(max=8.0)
+    last = 0.0
+    for epoch in range(1, epochs + 1):
+        perm = torch.randperm(X.shape[0], device=dev)
+        total = 0.0
+        for start in range(0, X.shape[0], 256):
+            idx = perm[start:start + 256]
+            rgb = R[idx].float().permute(0, 3, 1, 2) / 255.0
+            feat = policy.rgb_encoder(rgb)
+            logits = policy.rgb_head(torch.cat([X[idx], feat], dim=-1))
+            loss = F.cross_entropy(logits, y[idx], weight=weights)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            total += float(loss.item()) * len(idx)
+        last = total / max(1, X.shape[0])
+        if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+            print(f"rgb epoch {epoch}/{epochs} ce={last:.4f}", flush=True)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": policy.state_dict(),
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "obs_norm_stats": OBS_NORM_STATS,
+        "trained": True,
+        "use_rgb": True,
+        "use_mlp_head": False,
     }
     torch.save(payload, out / "policy.pt")
     summary = {"samples": int(X.shape[0]), "epochs": epochs, "ce": last, "out": str(out / "policy.pt")}
@@ -515,6 +591,8 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--mlp", action="store_true", help="train a nonlinear policy head")
+    parser.add_argument("--rgb", action="store_true", help="store 60x80 RGB frames with BC samples")
+    parser.add_argument("--train-rgb", action="store_true", help="train RGB adapter/head from --data")
     parser.add_argument("--online", action="store_true", help="full-model online behaviour cloning")
     parser.add_argument("--dagger", action="store_true", help="collect student rollouts with expert labels")
     parser.add_argument("--device", default="cuda")
@@ -528,7 +606,8 @@ def main() -> int:
         if not args.maps:
             parser.error("--maps is required with --collect")
         collect(args.maps, args.data, args.base, ticks=args.ticks,
-                max_maps=args.max_maps, start_index=args.start_index, device=args.device)
+                max_maps=args.max_maps, start_index=args.start_index,
+                use_rgb=args.rgb, device=args.device)
         return 0
     if args.train:
         train_bc(args.data, args.out, args.base, epochs=args.epochs,
@@ -547,6 +626,10 @@ def main() -> int:
                        args.base if args.base else "training/runs/bc_combat/policy.pt",
                        max_maps=args.max_maps, start_index=args.start_index,
                        device=args.device)
+        return 0
+    if args.train_rgb:
+        train_rgb(args.data, args.out, args.base, epochs=args.epochs,
+                  lr=args.lr, device=args.device)
         return 0
     parser.error("pass --test, --collect, or --train")
 
