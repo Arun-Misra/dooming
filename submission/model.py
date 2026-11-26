@@ -73,6 +73,22 @@ MACRO_ACTION_SPECS: tuple[tuple[str, tuple[int, ...]], ...] = (
 NUM_MACRO_ACTIONS = len(MACRO_ACTION_SPECS)
 MACRO_ACTIONS = np.array([vec for _, vec in MACRO_ACTION_SPECS], dtype=np.int8)
 
+MODEL_CONTRACT_VERSION = "1.0.0"
+ARCHITECTURE_SPEC: dict[str, Any] = {
+    "version": MODEL_CONTRACT_VERSION,
+    "num_rays": NUM_RAYS,
+    "num_ray_hit_types": NUM_RAY_HIT_TYPES,
+    "num_entity_types": NUM_ENTITY_TYPES,
+    "vitals_dim": VITALS_DIM,
+    "ego_grid_size": EGO_GRID_SIZE,
+    "ego_grid_channels": EGO_GRID_CHANNELS,
+    "spatial_channels": SPATIAL_MEM_CHANNELS,
+    "spatial_grid": SPATIAL_MEM_GRID,
+    "hidden_dim": 256,
+    "num_actions": NUM_MACRO_ACTIONS,
+    "obs_norm_stats": OBS_NORM_STATS,
+}
+
 
 class RecurrentState(NamedTuple):
     """Combined recurrent state for DoomPolicy."""

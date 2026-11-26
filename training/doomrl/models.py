@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
-from .obs import NUM_ENTITY_TYPES, NUM_RAY_HIT_TYPES, NUM_RAYS, RND_FEATURE_DIM, VITALS_DIM, flatten_rnd_features
+from .obs import NUM_ENTITY_TYPES, NUM_RAY_HIT_TYPES, NUM_RAYS, OBS_NORM_STATS, RND_FEATURE_DIM, VITALS_DIM, flatten_rnd_features
 
 # Button order from env/doom_env/spaces.py:
 # [0:MOVE_FORWARD, 1:MOVE_BACKWARD, 2:MOVE_LEFT, 3:MOVE_RIGHT,
@@ -55,6 +55,22 @@ EGO_GRID_SIZE = 31
 EGO_GRID_CHANNELS = 6  # free_space, wall, door, locked_door, enemy, item
 SPATIAL_MEM_CHANNELS = 24
 SPATIAL_MEM_GRID = 16  # 31x31 downsampled by stride-2 conv -> 16x16
+
+MODEL_CONTRACT_VERSION = "1.0.0"
+ARCHITECTURE_SPEC: dict[str, object] = {
+    "version": MODEL_CONTRACT_VERSION,
+    "num_rays": NUM_RAYS,
+    "num_ray_hit_types": NUM_RAY_HIT_TYPES,
+    "num_entity_types": NUM_ENTITY_TYPES,
+    "vitals_dim": VITALS_DIM,
+    "ego_grid_size": EGO_GRID_SIZE,
+    "ego_grid_channels": EGO_GRID_CHANNELS,
+    "spatial_channels": SPATIAL_MEM_CHANNELS,
+    "spatial_grid": SPATIAL_MEM_GRID,
+    "hidden_dim": 256,
+    "num_actions": NUM_MACRO_ACTIONS,
+    "obs_norm_stats": OBS_NORM_STATS,
+}
 
 
 class RecurrentState(NamedTuple):
