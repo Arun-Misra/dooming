@@ -18,6 +18,7 @@ import torch.nn as nn
 from torch.distributions import Categorical
 
 from .models import (
+    MACRO_ACTIONS,
     SPATIAL_MEM_CHANNELS,
     SPATIAL_MEM_GRID,
     DoomActorCritic,
@@ -29,6 +30,8 @@ from .obs import OBS_NORM_STATS, encode_obs
 if TYPE_CHECKING:
     from .curriculum import CurriculumManager
     from .intrinsic import IntrinsicCuriosity
+
+_ATTACK_ACTION_IDS = np.flatnonzero(MACRO_ACTIONS[:, 6] == 1)
 
 
 @dataclass(slots=True)
@@ -44,7 +47,7 @@ class PPOConfig:
     clip_coef: float = 0.2
     clip_vloss: bool = True
     vf_coef: float = 0.5
-    ent_coef: float = 0.02
+    ent_coef: float = 0.005
     lr: float = 3e-4
     adam_eps: float = 1e-5
     anneal_lr: bool = True
@@ -152,6 +155,7 @@ class RolloutBuffer:
         )
         self.episode_starts = torch.zeros((rollout_steps, num_envs), dtype=torch.bool)
         self.actions = torch.zeros((rollout_steps, num_envs), dtype=torch.int64)
+        self.prev_buttons = torch.zeros((rollout_steps, num_envs, 9), dtype=torch.float32)
         self.log_probs = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
         self.values = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
         self.rewards = torch.zeros((rollout_steps, num_envs), dtype=torch.float32)
@@ -182,6 +186,7 @@ class RolloutBuffer:
         intrinsic_reward: np.ndarray | torch.Tensor | None = None,
         truncated_after: np.ndarray | torch.Tensor | None = None,
         bootstrap_value: torch.Tensor | None = None,
+        prev_buttons: torch.Tensor | None = None,
     ) -> None:
         if self._ptr >= self.rollout_steps:
             raise IndexError("RolloutBuffer is full; call reset() before adding more steps")
@@ -192,6 +197,10 @@ class RolloutBuffer:
         self.spatial_hiddens[t].copy_(hidden_in.spatial.detach().cpu())
         self.episode_starts[t].copy_(episode_start.detach().cpu().to(torch.bool))
         self.actions[t].copy_(action.detach().cpu().to(torch.int64))
+        if prev_buttons is not None:
+            self.prev_buttons[t].copy_(torch.as_tensor(prev_buttons, dtype=torch.float32))
+        else:
+            self.prev_buttons[t].zero_()
         self.log_probs[t].copy_(log_prob.detach().cpu())
         self.values[t].copy_(value.detach().cpu())
         self.rewards[t].copy_(torch.as_tensor(reward, dtype=torch.float32))
@@ -267,15 +276,27 @@ def load_checkpoint(
 ) -> dict[str, Any]:
     """Load a checkpoint saved by ``save_checkpoint`` into model and optional components."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-    model.load_state_dict(ckpt["model_state_dict"])
+    missing, unexpected = model.load_state_dict(ckpt["model_state_dict"], strict=False)
+    if missing or unexpected:
+        print(
+            "warm-start: "
+            f"missing={sorted(missing)} unexpected={sorted(unexpected)}"
+        )
     if optimizer is not None and "optimizer_state_dict" in ckpt:
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        try:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        except (ValueError, KeyError) as exc:
+            # A warm start can add parameters (e.g. the spatial-warp gate).
+            print(f"optimizer state skipped: {type(exc).__name__}: {exc}")
     if curiosity is not None and "curiosity_state_dict" in ckpt:
         curiosity.load_state_dict(ckpt["curiosity_state_dict"])
         if "curiosity_extra" in ckpt:
             curiosity.load_extra_state_dict(ckpt["curiosity_extra"])
     if curiosity_optimizer is not None and "curiosity_optimizer_state_dict" in ckpt:
-        curiosity_optimizer.load_state_dict(ckpt["curiosity_optimizer_state_dict"])
+        try:
+            curiosity_optimizer.load_state_dict(ckpt["curiosity_optimizer_state_dict"])
+        except (ValueError, KeyError) as exc:
+            print(f"curiosity optimizer state skipped: {type(exc).__name__}: {exc}")
     if curriculum is not None and "curriculum_state_dict" in ckpt:
         curriculum.load_state_dict(ckpt["curriculum_state_dict"])
     return ckpt
@@ -384,6 +405,7 @@ class RecurrentPPO:
         completed_intrinsic: list[float] = []
         completed_components: list[dict[str, float]] = []
         moved_steps = 0
+        attack_steps = 0
         exits = 0
         deaths = 0
 
@@ -391,6 +413,7 @@ class RecurrentPPO:
         cur_enc_obs = self._encode(cur_obs)
         cur_hidden = hidden
         cur_ep_start = episode_start
+        last_buttons = torch.zeros((vec_env.num_envs, 9), dtype=torch.float32)
 
         for _ in range(self.config.rollout_steps):
             with torch.no_grad():
@@ -403,7 +426,9 @@ class RecurrentPPO:
                 action = dist.sample()
                 log_prob = dist.log_prob(action)
 
-            buttons = macro_to_buttons(action.cpu().numpy())
+            action_np = action.cpu().numpy()
+            attack_steps += int(np.isin(action_np, _ATTACK_ACTION_IDS).sum())
+            buttons = macro_to_buttons(action_np)
             next_obs, rewards, terms, truncs, infos = vec_env.step(buttons)
             done_after = np.logical_or(terms, truncs)
             trunc_only = np.logical_and(truncs, np.logical_not(terms))
@@ -444,6 +469,7 @@ class RecurrentPPO:
                 done_after=done_after,
                 truncated_after=trunc_only,
                 bootstrap_value=boot_vals,
+                prev_buttons=last_buttons,
             )
 
             # Track extrinsic episode returns and per-component sums for clean
@@ -474,6 +500,8 @@ class RecurrentPPO:
                     ep_lengths[i] = 0
                     ep_intrinsic[i] = 0.0
                     ep_components[i] = {}
+            last_buttons = torch.as_tensor(buttons, dtype=torch.float32)
+            last_buttons[torch.as_tensor(done_after, dtype=torch.bool)] = 0.0
 
             cur_obs = next_obs
             cur_enc_obs = next_enc_obs
@@ -501,6 +529,8 @@ class RecurrentPPO:
             "component_return_means": component_return_means,
             "moved_fraction": moved_steps
             / max(1, self.config.rollout_steps * vec_env.num_envs),
+            "attack_frac": attack_steps
+            / max(1, self.config.rollout_steps * vec_env.num_envs),
         }
         return cur_obs, cur_hidden, cur_ep_start, stats
 
@@ -516,7 +546,9 @@ class RecurrentPPO:
         """Run GAE + recurrent PPO epochs (and optional curiosity updates) over ``buffer``."""
         cfg = self.config
         if cfg.anneal_lr and progress is not None:
-            frac = max(0.0, 1.0 - float(progress))
+            # Keep a floor: short runs were ending at lr~5e-6 with policy_loss~0,
+            # so the last third of the budget did nothing.
+            frac = max(0.3, 1.0 - float(progress))
             for group in self.optimizer.param_groups:
                 group["lr"] = cfg.lr * frac
 
@@ -588,7 +620,10 @@ class RecurrentPPO:
                     if cfg.normalize_advantages and mb_adv.numel() > 1:
                         mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std(unbiased=False) + 1e-8)
 
-                    logits, new_val, _ = self.model(mb_obs, hidden=mb_h0, done=mb_done)
+                    mb_prev = buffer.prev_buttons[t0:t1, mb_envs].to(self.device)
+                    logits, new_val, _ = self.model(
+                        mb_obs, hidden=mb_h0, done=mb_done, prev_buttons=mb_prev
+                    )
                     dist = Categorical(logits=logits)
                     new_logp = dist.log_prob(mb_actions)
                     entropy = dist.entropy().mean()

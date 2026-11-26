@@ -169,8 +169,10 @@ def test_actor_critic_single_step_and_backward(use_depth: bool):
     rng = np.random.default_rng(7)
     batch = encode_batch([_fake_obs(rng), _fake_obs(rng, all_masked=True)], include_depth=use_depth)
     model = DoomActorCritic(use_depth=use_depth)
+    prev = torch.zeros(2, 9)
+    prev[:, 4] = 1.0  # turn left so the warp is non-identity
 
-    logits, value, hidden = model(batch)
+    logits, value, hidden = model(batch, prev_buttons=prev)
     assert logits.shape == (2, NUM_MACRO_ACTIONS)
     assert value.shape == (2,)
     assert isinstance(hidden, RecurrentState)

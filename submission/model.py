@@ -9,6 +9,7 @@ checkpoints saved during training load directly with exact numerical parity.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -29,6 +30,8 @@ EGO_GRID_SIZE = 31
 EGO_GRID_CHANNELS = 6
 SPATIAL_MEM_CHANNELS = 24
 SPATIAL_MEM_GRID = 16
+TURN_RADIANS_PER_STEP = math.radians(14.0625)
+HIDDEN_CELL_UNITS = 136.0
 
 VITALS_SCALE = np.array(
     [
@@ -358,6 +361,9 @@ class DoomPolicy(nn.Module):
 
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
+        self.warp_gate = nn.Parameter(
+            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), -4.0)
+        )
         self.entity_encoder = EntityEncoder(96)
         self.vitals_encoder = VitalsEncoder(64)
         concat_dim = 128 + 96 + 96 + 64
@@ -384,10 +390,44 @@ class DoomPolicy(nn.Module):
             ),
         )
 
+    def _warp_spatial(
+        self,
+        h_spatial: torch.Tensor,
+        prev_buttons: torch.Tensor | None,
+        vitals: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if prev_buttons is None:
+            return h_spatial
+        b = h_spatial.shape[0]
+        prev = prev_buttons.to(h_spatial.dtype).reshape(b, -1)
+        turn = (prev[:, 4] - prev[:, 5]) * TURN_RADIANS_PER_STEP
+        if vitals is None:
+            forward = prev[:, 0] - prev[:, 1]
+            right = prev[:, 3] - prev[:, 2]
+        else:
+            v = vitals.to(h_spatial.dtype).reshape(b, -1)
+            forward = v[:, 14] * 4.0 / HIDDEN_CELL_UNITS
+            right = v[:, 15] * 4.0 / HIDDEN_CELL_UNITS
+        cell = 2.0 / float(SPATIAL_MEM_GRID)
+        cos = torch.cos(turn)
+        sin = torch.sin(turn)
+        theta = torch.zeros((b, 2, 3), dtype=h_spatial.dtype, device=h_spatial.device)
+        theta[:, 0, 0] = cos
+        theta[:, 0, 1] = -sin
+        theta[:, 0, 2] = right * cell
+        theta[:, 1, 0] = sin
+        theta[:, 1, 1] = cos
+        theta[:, 1, 2] = -forward * cell
+        grid = F.affine_grid(theta, h_spatial.shape, align_corners=False)
+        warped = F.grid_sample(h_spatial, grid, align_corners=False, padding_mode="zeros")
+        gate = torch.sigmoid(self.warp_gate)
+        return h_spatial + gate * (warped - h_spatial)
+
     def forward(
         self,
         obs: dict[str, torch.Tensor],
         hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_buttons: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState]:
         b = obs["vitals"].shape[0]
         if hidden is None:
@@ -395,6 +435,7 @@ class DoomPolicy(nn.Module):
         else:
             h_gru, h_spatial = hidden
 
+        h_spatial = self._warp_spatial(h_spatial, prev_buttons, obs["vitals"])
         ray_feat = self.ray_encoder(obs["rays"])
         spatial_feat, next_spatial = self.spatial_memory(obs["rays"], h_spatial)
         ent_feat = self.entity_encoder(obs["entity_features"], obs["entity_type"], obs["entity_mask"])
@@ -416,6 +457,7 @@ class DoomPolicy(nn.Module):
         *,
         norm_stats: dict[str, Any] | None = None,
         deterministic: bool = True,
+        prev_buttons: np.ndarray | None = None,
     ) -> tuple[np.ndarray, RecurrentState]:
         """Single-observation inference returning (MultiBinary(9), next_hidden)."""
         device = next(self.parameters()).device
@@ -425,7 +467,10 @@ class DoomPolicy(nn.Module):
             include_depth=self.use_depth,
             norm_stats=norm_stats,
         )
-        logits, _, next_hidden = self.forward(enc, hidden=hidden)
+        prev_t = None if prev_buttons is None else torch.as_tensor(
+            prev_buttons, dtype=torch.float32, device=device
+        ).unsqueeze(0)
+        logits, _, next_hidden = self.forward(enc, hidden=hidden, prev_buttons=prev_t)
         if deterministic:
             idx = int(logits.argmax(dim=-1).item())
         else:
@@ -461,6 +506,10 @@ def load_policy(
         hidden_dim=int(cfg.get("hidden_dim", 256)),
         num_actions=int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
     ).to(device)
-    policy.load_state_dict(state_dict)
+    missing, unexpected = policy.load_state_dict(state_dict, strict=False)
+    if missing or unexpected:
+        # Warm-start: an older checkpoint may lack the gated spatial-warp
+        # parameter. It stays at its near-identity initial value.
+        print(f"policy warm-start: missing={sorted(missing)} unexpected={sorted(unexpected)}")
     policy.eval()
     return policy, norm_stats, MACRO_ACTIONS

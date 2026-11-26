@@ -75,12 +75,17 @@ class DoomAgent:
     def reset(self) -> None:
         """Called before every map: clear recurrent state and button latches."""
         self._state = self.policy.init_hidden(1, device=self.device)
+        self._prev_buttons = np.zeros(9, dtype=np.float32)
         self._use_cooldown = 0
 
-    def act(self, observation: dict) -> np.ndarray:
+    def act(self, observation: dict, *, stochastic: bool = False) -> np.ndarray:
         """Return a MultiBinary(9) action derived from the trained policy."""
         buttons, self._state = self.policy.act_obs(
-            observation, self._state, norm_stats=self.norm_stats, deterministic=True
+            observation,
+            self._state,
+            norm_stats=self.norm_stats,
+            deterministic=not stochastic,
+            prev_buttons=self._prev_buttons,
         )
         action = np.asarray(buttons, dtype=np.int8).copy()
         if self._use_cooldown > 0:
@@ -88,6 +93,7 @@ class DoomAgent:
             self._use_cooldown -= 1
         elif action[USE_BUTTON]:
             self._use_cooldown = USE_COOLDOWN_STEPS
+        self._prev_buttons = action.astype(np.float32)
         return action
 
     # ------------------------------------------------------------------ helpers

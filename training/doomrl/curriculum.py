@@ -41,28 +41,41 @@ def default_stage_gates() -> tuple[StageGate, ...]:
     )
 
 
-def scaled_stage_gates(total_steps: int) -> tuple[StageGate, ...]:
-    """Scale forced-promotion caps to the run budget.
+def scaled_stage_gates(total_steps: int, num_envs: int = 1) -> tuple[StageGate, ...]:
+    """Scale forced-promotion caps to the run budget and worker count.
 
     The caps are a safety valve, not a schedule: a stage that meets its exit-rate
-    gate promotes earlier. Scaling stops progression (keys/locks) from being
-    squeezed into a fixed 240k steps on every run; for a 3M-step run the caps
-    are 60k / 90k / 150k / 600k, so progression gets 20% of the budget.
+    gate promotes earlier. ``max_steps`` counts *total* environment steps, so a
+    20-env run burns a fixed fraction in 1/20 of the per-env time. The per-env
+    floor guarantees at least one full episode per worker before a stage can be
+    force-promoted; without it warmup was skipped with zero completed episodes.
     """
     total = max(1, int(total_steps))
+    envs = max(1, int(num_envs))
     fractions = {
         "warmup": 0.02,
         "combat": 0.03,
         "exploration": 0.05,
         "progression": 0.20,
     }
+    per_env_floor = {
+        "warmup": 600,
+        "combat": 600,
+        "exploration": 600,
+        "progression": 1_200,
+    }
     gates: list[StageGate] = []
     for gate in default_stage_gates():
         if gate.stage in fractions:
+            cap = max(
+                1_000,
+                int(total * fractions[gate.stage]),
+                per_env_floor[gate.stage] * envs,
+            )
             gate = StageGate(
                 stage=gate.stage,
                 min_steps=gate.min_steps,
-                max_steps=max(1_000, int(total * fractions[gate.stage])),
+                max_steps=cap,
                 target_exit_rate=gate.target_exit_rate,
                 target_mean_return=gate.target_mean_return,
             )

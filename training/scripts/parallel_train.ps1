@@ -62,7 +62,9 @@ $deadline = (Get-Date).AddMinutes(5)
 while (-not (Test-Path $watchCkpt) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
 
 if (Test-Path $watchCkpt) {
-    $watch = Start-Process -FilePath $py -ArgumentList @(
+    $watchMap = Get-ChildItem (Join-Path (Get-Location) "training\maps\run_balanced_curriculum\gauntlet") `
+        -Filter "*.wad" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    $watchArgs = @(
         "-m", "training.doomrl.watch",
         "--weights", $watchCkpt,
         "--reload", "5",
@@ -70,7 +72,10 @@ if (Test-Path $watchCkpt) {
         "--speed", "1",
         "--stochastic",
         "--port", $Port
-    ) -PassThru -RedirectStandardOutput (Join-Path $OutRoot "watch.out") `
+    )
+    if ($watchMap) { $watchArgs += @("--map", $watchMap) }
+    $watch = Start-Process -FilePath $py -ArgumentList $watchArgs `
+       -PassThru -RedirectStandardOutput (Join-Path $OutRoot "watch.out") `
        -RedirectStandardError (Join-Path $OutRoot "watch.err")
     Write-Host ("live viewer  http://localhost:{0}  pid={1}  (follows run_balanced/latest.pt)" -f $Port, $watch.Id)
 } else {

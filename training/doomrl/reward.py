@@ -30,10 +30,14 @@ class RewardConfig:
     key_reward: float = 3.0
     door_reward: float = 0.5
     locked_door_reward: float = 3.0
-    kill_reward: float = 1.5
+    kill_reward: float = 2.0
+    pickup_reward: float = 0.1
+    survival_reward: float = 0.005
+    wasted_shot_penalty: float = -0.02
     damage_taken_scale: float = -0.02
-    exploration_reward: float = 0.04
+    exploration_reward: float = 0.06
     exploration_cell_size: float = 96.0
+    exploration_cap: float = 1.5
     step_penalty: float = -0.003
     door_ceiling_delta: float = 16.0
 
@@ -80,7 +84,9 @@ class RewardShaper:
         self._prev_keys = np.zeros(6, dtype=bool)
         self._prev_health = 100.0
         self._prev_kills = 0.0
+        self._prev_items = 0.0
         self._prev_damage_taken = 0.0
+        self._explore_episode = 0.0
         self._prev_xy: tuple[float, float] | None = None
         self._last_moved = True
         self._init_sector_ceiling: np.ndarray | None = None
@@ -191,6 +197,7 @@ class RewardShaper:
         truncated: bool,
         info: dict[str, Any] | None = None,
         priv_state: dict[str, Any] | None = None,
+        action: Any | None = None,
     ) -> tuple[float, dict[str, float]]:
         """Compute shaped reward and a per-component breakdown for one step."""
         del truncated  # reserved for future episode-end shaping
@@ -212,7 +219,7 @@ class RewardShaper:
         # 2. Doors (sector ceiling rise, classified by door_lock)
         r_door = self._door_reward(priv_state)
 
-        # 3. Exploration (unique map cells; spinning yields 0)
+        # 3. Exploration (unique map cells; spinning yields 0; capped per episode)
         r_explore = 0.0
         moved = True
         xy = _extract_xy(priv_state)
@@ -223,12 +230,19 @@ class RewardShaper:
             cell = self._to_cell(xy)
             if cell not in self._visited_cells:
                 self._visited_cells.add(cell)
-                r_explore = cfg.exploration_reward
+                cap = cfg.exploration_cap if cfg.exploration_cap > 0 else float("inf")
+                room = max(0.0, cap - self._explore_episode)
+                r_explore = min(cfg.exploration_reward, room)
+                self._explore_episode += r_explore
         self._last_moved = moved
 
         # 4. Combat & survival
         kill_delta = self._delta_counter(priv_state, ("kills",), "_prev_kills")
         r_kill = kill_delta * cfg.kill_reward
+
+        item_delta = self._delta_counter(priv_state, ("items",), "_prev_items")
+        pickup_count = max(0.0, item_delta - new_keys)
+        r_pickup = pickup_count * cfg.pickup_reward
 
         if priv_state and "damage_taken" in priv_state:
             taken_delta = self._delta_counter(priv_state, ("damage_taken",), "_prev_damage_taken")
@@ -236,6 +250,16 @@ class RewardShaper:
             taken_delta = max(0.0, self._prev_health - health)
         self._prev_health = health
         r_dmg_taken = taken_delta * cfg.damage_taken_scale
+        r_survival = 0.0 if dead else cfg.survival_reward
+
+        # Wasted ammo: firing with no enemy in any ray costs a small penalty.
+        r_attack = 0.0
+        if action is not None:
+            buttons = np.asarray(action).reshape(-1)
+            fired = buttons.size > 6 and bool(buttons[6])
+            enemy_hit = bool((np.asarray(obs["rays"]["hit_type"]) == 4).any())
+            if fired and not enemy_hit:
+                r_attack = cfg.wasted_shot_penalty
 
         # 5. Terminal outcomes (exit & death), each paid at most once.
         r_exit = 0.0
@@ -264,7 +288,19 @@ class RewardShaper:
         # 6. Step/time penalty
         r_time = cfg.step_penalty
 
-        total = r_exit + r_death + r_key + r_door + r_explore + r_kill + r_dmg_taken + r_time
+        total = (
+            r_exit
+            + r_death
+            + r_key
+            + r_door
+            + r_explore
+            + r_kill
+            + r_pickup
+            + r_survival
+            + r_attack
+            + r_dmg_taken
+            + r_time
+        )
 
         breakdown = {
             "exit": float(r_exit),
@@ -273,6 +309,9 @@ class RewardShaper:
             "door": float(r_door),
             "explore": float(r_explore),
             "kill": float(r_kill),
+            "pickup": float(r_pickup),
+            "survival": float(r_survival),
+            "attack": float(r_attack),
             "damage_taken": float(r_dmg_taken),
             "time": float(r_time),
             "moved": 1.0 if moved else 0.0,
@@ -321,6 +360,7 @@ class ShapedDoomEnv:
             bool(truncated),
             info=info,
             priv_state=priv,
+            action=action,
         )
         info["raw_reward"] = float(raw_reward)
         info["reward_breakdown"] = breakdown
@@ -605,9 +645,9 @@ class MultiMapDoomEnv:
             chosen = self._current_wad
             self._episodes_on_map += 1
         assert self._inner is not None
-        # Same WAD for several episodes: keep the visited-cell set so the
-        # exploration bonus is paid per map, not per episode.
-        obs, info = self._inner.reset(seed=seed, keep_exploration=not must_switch)
+        # Reset the explored set every episode; the per-episode cap stops the
+        # 4-episode farming that persistence used to prevent.
+        obs, info = self._inner.reset(seed=seed, keep_exploration=False)
         info["wad_path"] = chosen
         return obs, info
 

@@ -84,25 +84,25 @@ __all__ = [
 
 HYPERPARAM_PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
         "intrinsic": {"int_coef": 0.02, "int_coef_final": 0.005, "rnd_weight": 0.5, "forward_weight": 0.5},
         "reward": {},
         "replay_mix": 0.25,
     },
     "high_explore": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 2.5e-4, "ent_coef": 0.035, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 2.5e-4, "ent_coef": 0.01, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
         "intrinsic": {"int_coef": 0.03, "int_coef_final": 0.008, "rnd_weight": 0.6, "forward_weight": 0.4},
         "reward": {"exploration_reward": 0.06, "key_reward": 3.5, "locked_door_reward": 3.0},
         "replay_mix": 0.30,
     },
     "combat_focus": {
-        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.015, "clip_coef": 0.15, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "ppo": {"rollout_steps": 128, "num_minibatches": 4, "chunk_len": 32, "update_epochs": 4, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.15, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
         "intrinsic": {"int_coef": 0.01, "int_coef_final": 0.003, "rnd_weight": 0.4, "forward_weight": 0.6},
         "reward": {"kill_reward": 2.5, "damage_taken_scale": -0.03},
         "replay_mix": 0.25,
     },
     "fast_smoke": {
-        "ppo": {"rollout_steps": 32, "num_minibatches": 2, "chunk_len": 16, "update_epochs": 2, "lr": 3e-4, "ent_coef": 0.02, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
+        "ppo": {"rollout_steps": 32, "num_minibatches": 2, "chunk_len": 16, "update_epochs": 2, "lr": 3e-4, "ent_coef": 0.005, "clip_coef": 0.2, "vf_coef": 0.5, "gamma": 0.995, "gae_lambda": 0.98},
         "intrinsic": {"int_coef": 0.02, "int_coef_final": 0.005, "rnd_weight": 0.5, "forward_weight": 0.5},
         "reward": {},
         "replay_mix": 0.25,
@@ -430,7 +430,7 @@ def run_ppo_training(
     if config.curriculum:
         curr_cfg = curriculum_config or CurriculumConfig(
             replay_mix_prob=config.replay_mix,
-            gates=scaled_stage_gates(config.total_steps),
+            gates=scaled_stage_gates(config.total_steps, config.num_envs),
         )
         curriculum = CurriculumManager(curr_cfg, start_stage=config.start_stage)
         tier_pools = discover_tier_pools(config, run_name)
@@ -741,7 +741,7 @@ def run_hyperparam_sweep(
         if trial_cfg.curriculum and curr_cfg is None:
             curr_cfg = CurriculumConfig(
                 replay_mix_prob=p["replay_mix"],
-                gates=scaled_stage_gates(trial_cfg.total_steps),
+                gates=scaled_stage_gates(trial_cfg.total_steps, trial_cfg.num_envs),
             )
         summary = run_ppo_training(
             trial_cfg,
@@ -829,7 +829,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=3e-4, help="Adam learning rate")
     parser.add_argument("--gamma", type=float, default=0.995, help="Discount factor")
     parser.add_argument("--gae-lambda", type=float, default=0.98, help="GAE lambda")
-    parser.add_argument("--ent-coef", type=float, default=0.02, help="Entropy bonus coefficient")
+    parser.add_argument("--ent-coef", type=float, default=0.005, help="Entropy bonus coefficient")
 
     # Phase 3 curriculum + curiosity flags
     parser.add_argument("--curriculum", action="store_true", default=False, help="Enable 5-stage tier curriculum")
@@ -895,7 +895,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.curriculum and (args.stage_min_steps is not None or args.stage_exit_rate is not None):
             default_curr = CurriculumConfig(
                 replay_mix_prob=args.replay_mix,
-                gates=scaled_stage_gates(config.total_steps),
+                gates=scaled_stage_gates(config.total_steps, config.num_envs),
             )
             gates = tuple(
                 StageGate(
@@ -946,7 +946,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.curriculum:
             default_curr = CurriculumConfig(
                 replay_mix_prob=replay_mix,
-                gates=scaled_stage_gates(config.total_steps),
+                gates=scaled_stage_gates(config.total_steps, config.num_envs),
             )
             if args.stage_min_steps is not None or args.stage_exit_rate is not None:
                 gates = tuple(

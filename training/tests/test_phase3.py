@@ -89,11 +89,12 @@ def test_intrinsic_curiosity_masks_done_and_updates_predictors():
 
 
 def test_scaled_stage_gates_fit_a_short_run():
-    gates = scaled_stage_gates(160_000)
+    gates = scaled_stage_gates(160_000, 20)
     cumulative = sum(g.max_steps or 0 for g in gates[:-1])
     # A 30-minute, 20-env run is ~160k steps; it must reach gauntlet with
-    # time left, and progression must get ~20% of the budget.
+    # time left, and warmup must get at least one full episode per worker.
     assert cumulative < 160_000
+    assert gates[0].max_steps >= 600 * 20
     assert gates[3].max_steps == 32_000
     assert gates[-1].max_steps is None
 
