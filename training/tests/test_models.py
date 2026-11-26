@@ -428,8 +428,8 @@ def test_architecture_freeze_and_state_dict_parity(use_depth: bool):
         assert train_sd[key].dtype == sub_sd[key].dtype, f"dtype mismatch for {key}"
 
 
-def test_three_way_export_parity_eager_submission_and_torchscript(tmp_path, monkeypatch):
-    """Verify training DoomActorCritic, submission.model.DoomPolicy, and TorchScript DoomAgent match."""
+def test_export_parity_eager_submission_and_agent(tmp_path, monkeypatch):
+    """Verify training DoomActorCritic, submission.model.DoomPolicy and the shipped agent match."""
     from submission.agent import DoomAgent
     from submission.model import encode_obs as sub_encode_obs, load_policy
     from training.doomrl.ppo import PPOConfig, save_checkpoint
@@ -447,18 +447,17 @@ def test_three_way_export_parity_eager_submission_and_torchscript(tmp_path, monk
         ppo_config=PPOConfig(),
     )
     export_dir = tmp_path / "weights"
-    export_policy(export_dir, checkpoint=ckpt_path)
+    policy_path = export_policy(export_dir, checkpoint=ckpt_path)
 
-    sub_policy, norm_stats, _ = load_policy(ckpt_path, norm_stats_path=export_dir / "meta.json")
-    traced = torch.jit.load(str(export_dir / "policy.pt"), map_location="cpu").eval()
-    monkeypatch.setenv("DOOM_AGENT_WEIGHTS_DIR", str(export_dir))
+    # Load the *exported* artefact: that is what the submission ships.
+    sub_policy, norm_stats, _ = load_policy(policy_path)
+    monkeypatch.setenv("DOOM_AGENT_WEIGHTS", str(policy_path))
     agent = DoomAgent(None, None, "cpu")
     agent.reset()
 
     rng = np.random.default_rng(314)
     h_eager = eager.init_hidden(1)
     h_sub = sub_policy.init_hidden(1)
-    gru_ts, sp_ts = eager.init_hidden(1)
 
     for step in range(8):
         raw = _fake_obs(rng, all_masked=(step % 2 == 1))
@@ -468,24 +467,11 @@ def test_three_way_export_parity_eager_submission_and_torchscript(tmp_path, monk
         with torch.no_grad():
             le, ve, h_eager = eager(enc_e, h_eager)
             ls, vs, h_sub = sub_policy(enc_s, h_sub)
-            lt, vt, gru_ts, sp_ts = traced(
-                enc_e["rays"],
-                enc_e["vitals"],
-                enc_e["entity_features"],
-                enc_e["entity_type"],
-                enc_e["entity_mask"],
-                gru_ts,
-                sp_ts,
-            )
 
         assert torch.allclose(le, ls, atol=1e-6)
         assert torch.allclose(ve, vs, atol=1e-6)
-        assert torch.allclose(le, lt, atol=1e-6)
-        assert torch.allclose(ve, vt, atol=1e-6)
         assert torch.allclose(h_eager.gru, h_sub.gru, atol=1e-6)
         assert torch.allclose(h_eager.spatial, h_sub.spatial, atol=1e-6)
-        assert torch.allclose(h_eager.gru, gru_ts, atol=1e-6)
-        assert torch.allclose(h_eager.spatial, sp_ts, atol=1e-6)
 
         agent_btn = agent.act(raw)
         eager_btn = macro_to_buttons(int(le.argmax(dim=-1).item()))

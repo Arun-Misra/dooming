@@ -109,10 +109,14 @@ def test_trained_checkpoint_exports_and_runs_submission_agent(tmp_path: Path, mo
     weights_dir = tmp_path / "exported_weights"
     policy_path = export_policy(weights_dir, checkpoint=ckpt)
     assert policy_path.is_file()
-    meta = json.loads((weights_dir / "meta.json").read_text(encoding="utf-8"))
-    assert meta["trained"] is True
 
-    monkeypatch.setenv("DOOM_AGENT_WEIGHTS_DIR", str(weights_dir))
+    import torch
+
+    payload = torch.load(policy_path, map_location="cpu", weights_only=False)
+    assert payload["trained"] is True
+    assert "model_state_dict" in payload and "obs_norm_stats" in payload
+
+    monkeypatch.setenv("DOOM_AGENT_WEIGHTS", str(policy_path))
     env = SyntheticDoomEnv(episode_ticks=40)
     agent = DoomAgent(env.observation_space, env.action_space, "cpu")
     obs, _ = env.reset(seed=0)
