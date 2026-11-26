@@ -1,0 +1,351 @@
+"""Training-only BFS expert and behaviour-cloning collector.
+
+The final submission never imports this file.  The expert uses privileged map
+geometry to produce macro-action labels; a recurrent policy is then trained to
+imitate those labels from ordinary observations.  This is teacher/student
+distillation, not an inference-time rule tree.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from training.doomrl.models import (
+    MACRO_ACTION_NAMES,
+    MACRO_ACTIONS,
+    DoomActorCritic,
+    macro_to_buttons,
+)
+from training.doomrl.obs import OBS_NORM_STATS, encode_obs
+from training.doomrl.ppo import load_checkpoint
+
+CELL = 96
+_DIRS = ((0, 1, 0.0), (-1, 0, 90.0), (0, -1, 180.0), (1, 0, 270.0))  # dc, dr, angle
+_NAME_TO_IDX = {name: i for i, name in enumerate(MACRO_ACTION_NAMES)}
+
+
+def _load_layout(wad_path: str):
+    from training.mapgen import generate_layout
+
+    path = Path(wad_path).resolve()
+    manifest = path.parent.parent / "manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    for rec in data["maps"]:
+        if Path(rec["wad_path"]).resolve() == path:
+            return generate_layout(rec["tier"], int(rec["seed"]))
+    raise FileNotFoundError(f"no manifest record for {path}")
+
+
+def _cell(layout, x: float, y: float) -> tuple[int, int]:
+    h = layout.grid.shape[0]
+    return h - 1 - int(y // layout.cell_size), int(x // layout.cell_size)
+
+
+def _bfs_next(grid: np.ndarray, start: tuple[int, int], goal: tuple[int, int]):
+    h, w = grid.shape
+    if start == goal:
+        return None
+    prev: dict[tuple[int, int], tuple[int, int]] = {}
+    q = deque([start])
+    seen = {start}
+    while q:
+        r, c = q.popleft()
+        for dr, dc, _ in _DIRS:
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < h and 0 <= nc < w):
+                continue
+            if int(grid[nr, nc]) < 0 or (nr, nc) in seen:
+                continue
+            seen.add((nr, nc))
+            prev[(nr, nc)] = (r, c)
+            if (nr, nc) == goal:
+                node = goal
+                while prev.get(node) != start:
+                    node = prev[node]
+                return node
+            q.append((nr, nc))
+    return None
+
+
+def _angle_diff(desired: float, current: float) -> float:
+    return (desired - current + 180.0) % 360.0 - 180.0
+
+
+def _key_cells(layout) -> list[tuple[int, int]]:
+    cells: list[tuple[int, int]] = []
+    meta = layout.meta or {}
+    first = meta.get("key_cell")
+    if first is not None:
+        cells.append(tuple(first))
+    for cell in meta.get("key_cells", []) or []:
+        cell = tuple(cell)
+        if cell not in cells:
+            cells.append(cell)
+    return cells
+
+
+def expert_action(layout, priv: dict, obs: dict) -> int:
+    grid = layout.grid
+    x, y = float(priv["x"]), float(priv["y"])
+    cur = _cell(layout, x, y)
+    er, ec, edir = layout.exit_edge
+    goal = (er, ec)
+    keys = np.asarray(priv.get("keys", []), dtype=np.float32).reshape(-1)
+    if keys.size:
+        candidates = _key_cells(layout)
+        held = int(keys.sum())
+        if candidates and held < len(candidates):
+            if held == 0:
+                goal = min(
+                    candidates,
+                    key=lambda cell: abs(cell[0] - cur[0]) + abs(cell[1] - cur[1]),
+                )
+            else:
+                # After one pickup, head for the other key cell (usually the far one).
+                goal = max(
+                    candidates,
+                    key=lambda cell: abs(cell[0] - cur[0]) + abs(cell[1] - cur[1]),
+                )
+
+    if cur == goal and goal == (er, ec):
+        desired = {"E": 0.0, "N": 90.0, "W": 180.0, "S": 270.0}[edir]
+        diff = _angle_diff(desired, float(priv["angle"]))
+        if abs(diff) > 12.0:
+            return _NAME_TO_IDX["TURN_LEFT" if diff > 0 else "TURN_RIGHT"]
+        return _NAME_TO_IDX["USE"]
+    if cur == goal:
+        goal = (er, ec)
+
+    hit = np.asarray(obs["rays"]["hit_type"])
+    dist = np.asarray(obs["rays"]["distance"])
+    enemies = np.flatnonzero(hit == 4)
+    if enemies.size:
+        j = int(enemies[np.argmin(dist[enemies])])
+        if float(dist[j]) < 0.8:
+            rel = j * (360.0 / len(hit))
+            if rel > 180.0:
+                rel -= 360.0
+            if abs(rel) > 10.0:
+                return _NAME_TO_IDX["TURN_LEFT" if rel > 0 else "TURN_RIGHT"]
+            return _NAME_TO_IDX["ATTACK"]
+
+    nxt = _bfs_next(grid, cur, goal)
+    if nxt is None:
+        return _NAME_TO_IDX["FORWARD"]
+    dr, dc = nxt[0] - cur[0], nxt[1] - cur[1]
+    desired = math.degrees(math.atan2(-dr, dc)) % 360.0
+    diff = _angle_diff(desired, float(priv["angle"]))
+
+    hit = np.asarray(obs["rays"]["hit_type"])
+    dist = np.asarray(obs["rays"]["distance"])
+    enemy_close = bool(((hit == 4) & (dist < 0.35)).any())
+    if enemy_close and abs(diff) < 25.0:
+        return _NAME_TO_IDX["FORWARD_ATTACK"]
+
+    if abs(diff) > 18.0:
+        return _NAME_TO_IDX["TURN_LEFT" if diff > 0 else "TURN_RIGHT"]
+
+    # Doors are hit type 2; locked doors are type 3. Forward-use opens either
+    # when the matching key is held.
+    ahead = hit[30:35]
+    if bool(((ahead == 2) | (ahead == 3)).any()):
+        return _NAME_TO_IDX["FORWARD_USE"]
+    return _NAME_TO_IDX["FORWARD"]
+
+
+def run_expert(wad_path: str, ticks: int = 2100) -> dict:
+    from doom_env import make_env
+
+    layout = _load_layout(wad_path)
+    env = make_env(wad_path, "MAP01", episode_ticks=ticks, render_buffers=False)
+    obs, _ = env.reset(seed=0)
+    steps = cells = kills = 0
+    visited: set[tuple[int, int]] = set()
+    try:
+        while True:
+            priv = env.privileged_state()
+            visited.add(_cell(layout, float(priv["x"]), float(priv["y"])))
+            action = expert_action(layout, priv, obs)
+            obs, _, term, trunc, info = env.step(macro_to_buttons(action))
+            steps += 1
+            if term or trunc:
+                break
+        final = env.privileged_state()
+        kills = int(final.get("kills", 0))
+        return {
+            "outcome": "exit" if final.get("exit_reached") else ("died" if final.get("dead") else "tick"),
+            "steps": steps,
+            "cells": len(visited),
+            "kills": kills,
+        }
+    finally:
+        env.close()
+
+
+def _load_model(path: str, device: torch.device) -> DoomActorCritic:
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    model = DoomActorCritic()
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device).eval()
+    return model
+
+
+def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
+            max_maps: int = 0, start_index: int = 0, device: str = "cuda") -> dict:
+    from doom_env import make_env
+
+    dev = torch.device(device)
+    model = _load_model(base, dev)
+    captured: dict[str, torch.Tensor] = {}
+
+    def hook(_module, inputs, _output):
+        captured["h"] = inputs[0].detach()
+
+    handle = model.policy_head.register_forward_hook(hook)
+    maps = sorted(Path(map_dir).glob("*.wad"))
+    if start_index > 0:
+        maps = maps[start_index:]
+    if max_maps > 0:
+        maps = maps[:max_maps]
+
+    X: list[np.ndarray] = []
+    y: list[int] = []
+    exits = 0
+    try:
+        for i, path in enumerate(maps):
+            layout = _load_layout(str(path))
+            env = make_env(str(path), "MAP01", episode_ticks=ticks, render_buffers=False)
+            obs, _ = env.reset(seed=0)
+            hidden = model.init_hidden(1, device=dev)
+            prev = np.zeros(9, dtype=np.float32)
+            ep_X: list[np.ndarray] = []
+            ep_y: list[int] = []
+            outcome = "tick"
+            try:
+                while True:
+                    priv = env.privileged_state()
+                    action = expert_action(layout, priv, obs)
+                    enc = encode_obs(obs, device=dev)
+                    prev_t = torch.as_tensor(prev, dtype=torch.float32, device=dev).unsqueeze(0)
+                    with torch.no_grad():
+                        _, _, hidden = model(enc, hidden, prev_buttons=prev_t)
+                    ep_X.append(captured["h"].squeeze(0).float().cpu().numpy())
+                    ep_y.append(action)
+                    buttons = macro_to_buttons(action)
+                    prev = buttons.astype(np.float32)
+                    obs, _, term, trunc, _ = env.step(buttons)
+                    if term or trunc:
+                        break
+                final = env.privileged_state()
+                outcome = "exit" if final.get("exit_reached") else (
+                    "died" if final.get("dead") else "tick"
+                )
+            finally:
+                env.close()
+            if outcome == "exit":
+                exits += 1
+                X.extend(ep_X)
+                y.extend(ep_y)
+            if (i + 1) % 10 == 0 or i == 0:
+                print(f"{i + 1}/{len(maps)} {path.name} {outcome} samples={len(X)}", flush=True)
+    finally:
+        handle.remove()
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    arr_X = np.asarray(X, dtype=np.float32)
+    arr_y = np.asarray(y, dtype=np.int64)
+    np.savez_compressed(out, X=arr_X, y=arr_y)
+    summary = {"maps": len(maps), "exits": exits, "samples": int(len(y)), "out": str(out)}
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+def train_bc(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
+             lr: float = 1e-3, device: str = "cuda") -> dict:
+    dev = torch.device(device)
+    data = np.load(data_path)
+    X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
+    y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
+    model = _load_model(base, dev)
+    for name, param in model.named_parameters():
+        if not name.startswith("policy_head"):
+            param.requires_grad_(False)
+    opt = torch.optim.Adam(model.policy_head.parameters(), lr=lr)
+    counts = torch.bincount(y, minlength=len(MACRO_ACTION_NAMES)).float().clamp(min=1.0)
+    weights = (counts.sum() / counts).clamp(max=8.0)
+    last = 0.0
+    for epoch in range(1, epochs + 1):
+        perm = torch.randperm(X.shape[0], device=dev)
+        total = 0.0
+        for start in range(0, X.shape[0], 256):
+            idx = perm[start:start + 256]
+            logits = model.policy_head(X[idx])
+            loss = F.cross_entropy(logits, y[idx], weight=weights)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            total += float(loss.item()) * len(idx)
+        last = total / max(1, X.shape[0])
+        if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+            print(f"epoch {epoch}/{epochs} ce={last:.4f}", flush=True)
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "obs_norm_stats": OBS_NORM_STATS,
+        "trained": True,
+    }
+    torch.save(payload, out / "policy.pt")
+    summary = {"samples": int(X.shape[0]), "epochs": epochs, "ce": last, "out": str(out / "policy.pt")}
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--map", default=None)
+    parser.add_argument("--ticks", type=int, default=2100)
+    parser.add_argument("--test", action="store_true")
+    parser.add_argument("--collect", action="store_true")
+    parser.add_argument("--train", action="store_true")
+    parser.add_argument("--maps", default=None, help="directory of .wad maps to collect")
+    parser.add_argument("--data", default="training/data/bc_combat.npz")
+    parser.add_argument("--out", default="training/runs/bc_combat")
+    parser.add_argument("--base", default="training/runs/run_balanced_maps500/checkpoints/best.pt")
+    parser.add_argument("--max-maps", type=int, default=0)
+    parser.add_argument("--start-index", type=int, default=0)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+    if args.test:
+        if not args.map:
+            parser.error("--map is required with --test")
+        print(json.dumps(run_expert(args.map, args.ticks)))
+        return 0
+    if args.collect:
+        if not args.maps:
+            parser.error("--maps is required with --collect")
+        collect(args.maps, args.data, args.base, ticks=args.ticks,
+                max_maps=args.max_maps, start_index=args.start_index, device=args.device)
+        return 0
+    if args.train:
+        train_bc(args.data, args.out, args.base, epochs=args.epochs,
+                 lr=args.lr, device=args.device)
+        return 0
+    parser.error("pass --test, --collect, or --train")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

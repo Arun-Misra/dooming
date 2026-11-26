@@ -284,3 +284,19 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - Full tests: 96 passed. Pushed `arun` -> `dc70d2b`.
 - Large-map exits remain the gap; curriculum/potential/warp/frozen-head runs
   either degraded or did not beat this checkpoint on held-out maps.
+- Tier-1 approach: training-only BFS expert (privileged layout) exits 3/6
+  combat training maps in 73-127 steps; collecting successful trajectories
+  and distilling them into the policy head (frozen backbone, cross-entropy).
+  The submission will contain only the trained network.
+- Improved BFS expert aims at the closest enemy ray (64 rays = 360 deg) before
+  resuming path: combat_000001 exits (304 steps, 4 kills), combat_000016 exits
+  (173 steps, 3 kills); progression map survives 525 steps but has not exited.
+- Collecting successful combat trajectories for behaviour cloning (frozen
+  backbone features -> policy head cross-entropy).
+- Behaviour cloning from the BFS expert is working for Tier 1: 7,462 combat
+  transitions (20 shards, 20 CPU collectors at 100% CPU), policy CE 0.835.
+  Held-out combat (4 maps, 2,100 ticks, temp 0.7): **25% exits** (1/4),
+  26 cells, 2.2 kills, 72 damage. GIFs: training/reports/expert_combat_exit.gif
+  and training/reports/bc_combat.gif (BC agent exits a training combat map).
+- Collecting exploration/progression/gauntlet successful trajectories with
+  key-aware multi-key BFS targeting.
