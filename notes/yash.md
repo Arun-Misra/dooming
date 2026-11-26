@@ -36,13 +36,22 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 2 — Learning works
 
 **Log**
--
+- 2026-11-26: Rebased `yash` onto `origin/dev` (`12ed556`, including Arun's `evaluate.py`, Om's `mapgen/`, and Krish's Phase 2 `obs.py`/`models.py` with `RecurrentState(gru, spatial)` ConvGRU + masked entity attention).
+- Implemented `training/doomrl/ppo.py`:
+  - `PPOConfig`, `compute_gae()` (supporting terminal vs time-limit truncation `final_observation` bootstrapping), `RolloutBuffer` (CPU-stored encoded `(T, B)` tensors + both `gru` and `spatial` `RecurrentState` tensors + `episode_starts` alignment), `save_checkpoint()` / `load_checkpoint()` (atomic `.pt` writes bundling `OBS_NORM_STATS`), and `RecurrentPPO` (truncated-BPTT sequence chunks, clipped policy/value losses, entropy bonus, gradient clipping, KL early stopping, LR annealing).
+- Upgraded `training/train.py`:
+  - Wired `--mode ppo` (default) alongside `--mode rollout` (Phase 1 compatibility), `--tiers` procedural map generation via `training.mapgen`, `--resume`, `--save-interval`, `latest.pt`/`best.pt`/`ckpt_<step>.pt` checkpointing, and `resolve_device("auto")` CUDA GRU probe (falls back cleanly to CPU if GPU compute capability lacks kernels in the local PyTorch wheel, e.g., RTX 5080 `sm_120` on `cu126`).
+- Added `training/tests/test_ppo.py` and updated `training/README.md`.
 
-**Phase report**
-- Done:
+**Phase report** (at phase end)
+- Done: `training/doomrl/ppo.py`, `training/train.py`, `training/tests/test_ppo.py`, `training/README.md`.
 - Verified by:
+  - `python -m pytest training/tests -v` (after rebasing onto `12ed556` and adapting `ppo.py` to `RecurrentState`) -> `42 passed, 4 skipped` in `20.16s` (the 4 skipped tests are the `doom_env`/`vizdoom`-gated tests in `test_mapgen.py`, `test_models.py`, and `test_ppo.py`).
+  - `python training/train.py --dry-run --num-envs 8 --total-steps 50000 --episode-ticks 200 --run-name phase2_smoke_50k` (prior to `RecurrentState` rebase) -> exited `0` (`updates=49`, `total_steps=50176`, `sps=329.7` on CPU, `mean_return=22.20`, `explained_variance=0.9945`, `value_loss=0.0213`, `entropy=0.593`, `latest.pt` & `best.pt` saved).
 - Blocked / risks:
-- Carried into phase 3:
+  - `env/` (`doom_env`) is still absent from the repo checkout, so live ViZDoom tier 1–2 training and `validate.py` cannot run locally until `env/` is restored.
+  - Local `torch==2.14.1+cu126` lacks `sm_120` kernels for RTX 5080 (`resolve_device("auto")` safely falls back to CPU; installing a CUDA 13.x PyTorch wheel or running in the official Docker/RTX 3090 image will restore GPU training).
+- Carried into phase 3: Add `intrinsic.py` (RND + forward/inverse curiosity), `curriculum.py` (tier ladder + replay mixing), and tune on live tier 1–4 maps once `env/` is restored.
 
 ---
 
