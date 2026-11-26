@@ -336,3 +336,15 @@ session, and complete the phase report before opening the phase PR to `dev`.
   baseline. Submission remains BC-combat, temp 0.7.
 - Conclusion: held-out exit failure is the global-map/partial-observability
   gap; RGB alone with 3.6k samples does not solve it.
+## Root-cause diagnostic (2026-11-27)
+- Teacher on the exact 1M+ held-out seeds: combat 3/4 exits, exploration
+  2/4, progression 2/4, gauntlet 0/4. The teacher can solve most held-out
+  combat/exploration/progression maps.
+- BC-combat student teacher-forcing top-1 on those same expert states:
+  combat 0.416, exploration 0.198, progression 0.369, gauntlet 0.441.
+  The student cannot even reproduce the expert action on expert trajectories
+  on unseen maps. This is observation aliasing / missing global map, not
+  insufficient reward or data.
+- Online full-model BC on 100 fresh big2000 combat maps is running as the last
+  representation test; the current submission remains BC-combat, tier-1 exit
+  25%, validated.
