@@ -358,3 +358,12 @@ session, and complete the phase report before opening the phase PR to `dev`.
   global BFS action on unseen layouts. A global occupancy map or RGB feature
   branch (with substantially more RGB data/permission) is required.
 - Submission remains BC-combat, tier-1 exit 25%, validate PASS, pushed.
+## RGB branch results (2026-11-27)
+- RGB3 combat (14,833 frames, CE 0.640): held-out combat 25% exits (1/4),
+  44 cells, 4.2 kills, 0 damage -> exported to submission; validate PASS
+  (init 11.1 s, p99 14.3 ms, GPU 191 MB). Better than ray-only BC-combat
+  (26 cells, 2.2 kills, 72 damage) at the same exit rate.
+- RGB3 exploration (12,639 frames, CE 0.651): 0/4 exits, 68 cells. RGB improves
+  local exploration but not exit behavior.
+- Still blocked: teacher exits 2/4 held-out exploration, student 0; local RGB
+  cues are not a global map. Tier 2-4 exits remain 0.
