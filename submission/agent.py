@@ -46,15 +46,21 @@ class DoomAgent:
         self.entity_scale = np.asarray(meta["norm"]["entity_scale"], dtype=np.float32)
         self.clip = float(meta["norm"]["clip_range"])
         self.hidden_dim = int(meta["hidden_dim"])
+        self.spatial_channels = int(meta["spatial_channels"])
+        self.spatial_grid = int(meta["spatial_grid"])
 
-        self._hidden = None
+        self._gru = None
+        self._spatial = None
         self._use_cooldown = 0
         self.reset()
         self._warm_up()
 
     def reset(self) -> None:
         """Called before every map: clear recurrent state and button latches."""
-        self._hidden = torch.zeros(1, 1, self.hidden_dim, device=self.device)
+        self._gru = torch.zeros(1, 1, self.hidden_dim, device=self.device)
+        self._spatial = torch.zeros(
+            1, self.spatial_channels, self.spatial_grid, self.spatial_grid, device=self.device
+        )
         self._use_cooldown = 0
 
     def act(self, observation: dict) -> np.ndarray:
@@ -64,7 +70,9 @@ class DoomAgent:
         features, entity_type, mask = self._entities(observation["visible_entities"])
 
         with torch.no_grad():
-            logits, _, self._hidden = self.module(rays, vitals, features, entity_type, mask, self._hidden)
+            logits, _, self._gru, self._spatial = self.module(
+                rays, vitals, features, entity_type, mask, self._gru, self._spatial
+            )
 
         action = self.macro[int(torch.argmax(logits, dim=-1).item())].copy()
         if self._use_cooldown > 0:
@@ -83,6 +91,9 @@ class DoomAgent:
             torch.zeros(1, MAX_ENTITIES, dtype=torch.int64, device=self.device),
             torch.zeros(1, MAX_ENTITIES, dtype=torch.bool, device=self.device),
             torch.zeros(1, 1, self.hidden_dim, device=self.device),
+            torch.zeros(
+                1, self.spatial_channels, self.spatial_grid, self.spatial_grid, device=self.device
+            ),
         )
         with torch.no_grad():
             self.module(*zeros)

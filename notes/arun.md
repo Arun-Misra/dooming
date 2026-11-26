@@ -71,13 +71,29 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 3 — Metrics & ablations
 
 **Log**
--
+- 2026-11-26 — Adapted the export/agent pair to Krish's phase-2 model (RecurrentState
+  with `gru` + 24×16×16 ConvGRU spatial state): the TorchScript wrapper now takes and
+  returns both states, `submission/agent.py` resets and threads both, and `meta.json`
+  carries `spatial_channels`/`spatial_grid`. Re-exported weights (3.26 MB).
+- 2026-11-26 — Extended `training/doomrl/evaluate.py` for phase 3: per-tier suites
+  generated from `training.mapgen` (combat/exploration/progression/gauntlet), tier
+  aggregation, repeatable `--variant NAME=random|agent:WEIGHTS_DIR` for ablation
+  comparisons, markdown report + JSON. Re-ran the full suite into
+  `training/reports/phase3.md`.
+- Results (placeholder weights, 1 map/tier, seed 0): both variants exit 0%, die early
+  on combat/gauntlet (random: 16 cells, `init` policy: 18–25 cells). This validates
+  the measurement path only, as expected without PPO training.
 
 **Phase report**
-- Done:
-- Verified by:
-- Blocked / risks:
-- Carried into phase 4:
+- Done: per-tier harness, variant/ablation comparisons, generated report, agent
+  adapted to the new recurrent state.
+- Verified by: `pytest training/tests -q` (60 passed), `validate.py` PASS
+  (init 2.0 s, p50 1.7 ms, p99 2.6 ms), report committed under
+  `training/reports/phase3.md`.
+- Blocked / risks: real ablation conclusions need trained checkpoints (Yash's PPO)
+  and Krish's model frozen; current numbers are pipeline validation only.
+- Carried into phase 4: rerun the suite with final weights, LFS release, `--docker`
+  validation, 2-page brief.
 
 ---
 

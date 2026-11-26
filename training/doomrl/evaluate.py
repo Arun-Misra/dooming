@@ -1,29 +1,43 @@
-"""Evaluation harness: run any `reset()/act(obs)` agent over map specs and tabulate results.
+"""Per-tier evaluation harness with variant (ablation) comparison.
 
-The policy interface matches the submission contract (docs/CONTRACT.md §6), so a
-trained `DoomAgent` can be dropped in unchanged in phase 2. The phase-1 default is
-a seeded random policy, which gives the baseline table for the project brief.
+Runs any `reset()/act(obs)` agent over per-tier map suites and reports metrics
+grouped by tier and by variant, as a markdown table and optional JSON.
 
-`privileged_state()` is used here for metrics only. It is never passed to the
-agent: this is an evaluation tool, not part of the submission.
+Policies are contract-shaped (`submission.agent.DoomAgent` drops in unchanged), so
+this tool is also what phase-3 ablation runs use: pass several `--variant` entries
+and compare them on the same seeds and maps.
+
+`privileged_state()` is used for metrics only. It is never passed to the agent.
 
 Usage:
-    uv run python -m training.doomrl.evaluate --maps maps/two_rooms.wad --seeds 0 1 2
-    uv run python -m training.doomrl.evaluate --maps maps/two_rooms.wad:MAP01 --json out.json
+    # random baseline over one generated map per tier
+    uv run python -m training.doomrl.evaluate
+
+    # ablation: random vs an exported policy
+    uv run python -m training.doomrl.evaluate \
+        --variant random --variant init=agent:submission/weights \
+        --report training/reports/phase3.md
+
+    # custom maps
+    uv run python -m training.doomrl.evaluate --suite custom --maps maps/two_rooms.wad
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
 from doom_env import make_env
+from training.mapgen import TIERS as MAP_TIERS
+from training.mapgen import generate_layout, write_wad
 
 COVERAGE_CELL = 64.0  # map units, only used for the "unique cells" metric
+DEFAULT_TIERS = ("combat", "exploration", "progression", "gauntlet")
 
 
 @dataclass(frozen=True)
@@ -31,19 +45,22 @@ class MapSpec:
     wad: str
     map_name: str = "MAP01"
     ticks: int = 2100
+    tier: str = "custom"
 
     @property
     def label(self) -> str:
         return f"{Path(self.wad).name}:{self.map_name}"
 
     @staticmethod
-    def parse(text: str, ticks: int) -> "MapSpec":
+    def parse(text: str, ticks: int, tier: str = "custom") -> "MapSpec":
         wad, _, map_name = text.partition(":")
-        return MapSpec(wad=wad, map_name=(map_name or "MAP01").upper(), ticks=ticks)
+        return MapSpec(wad=wad, map_name=(map_name or "MAP01").upper(), ticks=ticks, tier=tier)
 
 
 @dataclass
 class EpisodeResult:
+    variant: str
+    tier: str
     map: str
     seed: int
     outcome: str
@@ -57,7 +74,7 @@ class EpisodeResult:
 
 
 class RandomAgent:
-    """Seeded random policy: the phase-1 baseline."""
+    """Seeded random policy: baseline and null variant."""
 
     def __init__(self, action_space, seed: int = 0):
         self.action_space = action_space
@@ -70,7 +87,37 @@ class RandomAgent:
         return self.rng.integers(0, 2, size=self.action_space.shape, dtype=np.int8)
 
 
-def run_episode(env, agent, seed: int, label: str) -> EpisodeResult:
+# --------------------------------------------------------------------- variants
+def variant_factory(spec: str):
+    """`random` or `agent:WEIGHTS_DIR` -> factory(observation_space, action_space, seed)."""
+    if spec == "random":
+        return lambda obs_space, act_space, seed: RandomAgent(act_space, seed)
+    if spec.startswith("agent:"):
+        weights_dir = spec.split(":", 1)[1]
+
+        def factory(obs_space, act_space, seed):
+            import os
+
+            os.environ["DOOM_AGENT_WEIGHTS_DIR"] = weights_dir
+            from submission.agent import DoomAgent
+
+            return DoomAgent(obs_space, act_space, "cpu")
+
+        return factory
+    raise ValueError(f"unknown variant spec {spec!r}; use 'random' or 'agent:WEIGHTS_DIR'")
+
+
+def parse_variant(text: str) -> tuple[str, str]:
+    name, sep, spec = text.partition("=")
+    if not sep:
+        return text, text
+    if not name or not spec:
+        raise ValueError(f"bad --variant {text!r}; expected NAME=SPEC")
+    return name, spec
+
+
+# ---------------------------------------------------------------------- episodes
+def run_episode(env, agent, seed: int) -> dict:
     obs, _ = env.reset(seed=seed)
     agent.reset()
     visited: set[tuple[int, int]] = set()
@@ -87,74 +134,131 @@ def run_episode(env, agent, seed: int, label: str) -> EpisodeResult:
             break
 
     outcome = "exit" if state["exit_reached"] else ("died" if state["dead"] else "tick cap")
-    return EpisodeResult(
-        map=label,
-        seed=seed,
-        outcome=outcome,
-        steps=steps,
-        total_reward=total,
-        kills=state["kills"],
-        damage_taken=state["damage_taken"],
-        keys=int(np.sum(state["keys"])),
-        cells_visited=len(visited),
-        min_health=min_health,
-    )
+    return {
+        "outcome": outcome,
+        "steps": steps,
+        "total_reward": total,
+        "kills": state["kills"],
+        "damage_taken": state["damage_taken"],
+        "keys": int(np.sum(state["keys"])),
+        "cells_visited": len(visited),
+        "min_health": min_health,
+    }
 
 
-def evaluate(specs: list[MapSpec], seeds: list[int], agent_factory=RandomAgent) -> list[EpisodeResult]:
+def evaluate(variant: str, spec: str, specs: list[MapSpec], seeds: list[int]) -> list[EpisodeResult]:
+    factory = variant_factory(spec)
     results: list[EpisodeResult] = []
-    for spec in specs:
-        env = make_env(spec.wad, spec.map_name, episode_ticks=spec.ticks)
+    for map_spec in specs:
+        env = make_env(map_spec.wad, map_spec.map_name, episode_ticks=map_spec.ticks)
         try:
             for seed in seeds:
-                results.append(run_episode(env, agent_factory(env.action_space, seed), seed, spec.label))
+                agent = factory(env.observation_space, env.action_space, seed)
+                metrics = run_episode(env, agent, seed)
+                results.append(EpisodeResult(
+                    variant=variant,
+                    tier=map_spec.tier,
+                    map=map_spec.label,
+                    seed=seed,
+                    **metrics,
+                ))
         finally:
             env.close()
     return results
 
 
-def summarize(results: list[EpisodeResult]) -> str:
-    """Markdown table, one row per map plus an overall row."""
-    by_map: dict[str, list[EpisodeResult]] = {}
-    for row in results:
-        by_map.setdefault(row.map, []).append(row)
-
-    def line(name: str, rows: list[EpisodeResult]) -> str:
-        n = len(rows)
-        return (
-            f"| {name} | {n} | {100 * sum(r.outcome == 'exit' for r in rows) / n:.0f}% "
-            f"| {np.mean([r.total_reward for r in rows]):.2f} "
-            f"| {np.mean([r.kills for r in rows]):.1f} "
-            f"| {np.mean([r.damage_taken for r in rows]):.0f} "
-            f"| {np.mean([r.keys for r in rows]):.1f} "
-            f"| {np.mean([r.steps for r in rows]):.0f} "
-            f"| {np.mean([r.cells_visited for r in rows]):.0f} |"
-        )
-
-    header = (
-        "| Map | Episodes | Exit | Return | Kills | Damage | Keys | Steps | Cells |\n"
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+# ---------------------------------------------------------------------- reporting
+def _row(name: str, rows: list[EpisodeResult]) -> str:
+    n = len(rows)
+    return (
+        f"| {name} | {n} | {100 * sum(r.outcome == 'exit' for r in rows) / n:.0f}% "
+        f"| {np.mean([r.total_reward for r in rows]):.2f} "
+        f"| {np.mean([r.kills for r in rows]):.1f} "
+        f"| {np.mean([r.damage_taken for r in rows]):.0f} "
+        f"| {np.mean([r.keys for r in rows]):.1f} "
+        f"| {np.mean([r.steps for r in rows]):.0f} "
+        f"| {np.mean([r.cells_visited for r in rows]):.0f} |"
     )
-    rows = [header]
-    for name, group in by_map.items():
-        rows.append(line(name, group))
-    if len(by_map) > 1:
-        rows.append(line("**all**", results))
-    return "\n".join(rows)
+
+
+def summarize(results: list[EpisodeResult]) -> str:
+    """Markdown table: one row per (variant, tier) plus a per-variant overall row."""
+    header = (
+        "| Variant | Tier | Episodes | Exit | Return | Kills | Damage | Keys | Steps | Cells |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+    )
+    lines = [header]
+    tiers = list(dict.fromkeys(r.tier for r in results))
+    variants = list(dict.fromkeys(r.variant for r in results))
+    for variant in variants:
+        for tier in tiers:
+            rows = [r for r in results if r.variant == variant and r.tier == tier]
+            if rows:
+                lines.append(_row(f"{variant} / {tier}", rows))
+        rows = [r for r in results if r.variant == variant]
+        lines.append(_row(f"**{variant} / all**", rows))
+    return "\n".join(lines)
+
+
+def build_report(results: list[EpisodeResult], args: argparse.Namespace) -> str:
+    variants = ", ".join(f"`{name}`" for name in dict.fromkeys(r.variant for r in results))
+    return (
+        "# Phase 3 — per-tier evaluation\n\n"
+        f"- suite: `{args.suite}`\n"
+        f"- tiers: {', '.join(args.tiers)}\n"
+        f"- maps per tier: {args.maps_per_tier}\n"
+        f"- seeds: {', '.join(str(s) for s in args.seeds)}\n"
+        f"- variants: {variants}\n"
+        f"- ticks per episode: {args.ticks}\n\n"
+        f"{summarize(results)}\n\n"
+        "> Metrics come from `privileged_state()` and are used for evaluation only.\n"
+        "> Treat the numbers as placeholders until a trained PPO checkpoint replaces `submission/weights`.\n"
+    )
+
+
+def generated_specs(tiers, per_tier: int, ticks: int, seed0: int = 0) -> list[MapSpec]:
+    out = Path(tempfile.mkdtemp(prefix="doom-eval-"))
+    specs: list[MapSpec] = []
+    for ti, tier in enumerate(tiers):
+        if tier not in MAP_TIERS:
+            raise ValueError(f"unknown tier {tier!r}; expected one of {MAP_TIERS}")
+        for i in range(per_tier):
+            layout = generate_layout(tier, seed=seed0 + 1000 * ti + i)
+            path = write_wad(layout, out / f"{tier}_{i}.wad")
+            specs.append(MapSpec(str(path), "MAP01", ticks, tier))
+    return specs
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("generated", "custom"), default="generated")
     parser.add_argument("--maps", nargs="+", default=["maps/two_rooms.wad"],
-                        help="WAD or WAD:MAP entries (default: the test map)")
-    parser.add_argument("--ticks", type=int, default=2100, help="episode tick cap")
-    parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2], help="reset seeds")
-    parser.add_argument("--json", help="write per-episode results to this file")
+                        help="custom WAD[:MAP] entries (with --suite custom)")
+    parser.add_argument("--tiers", nargs="+", default=list(DEFAULT_TIERS), choices=list(MAP_TIERS))
+    parser.add_argument("--maps-per-tier", type=int, default=1)
+    parser.add_argument("--ticks", type=int, default=2100)
+    parser.add_argument("--seeds", nargs="+", type=int, default=[0])
+    parser.add_argument("--variant", action="append", default=None,
+                        metavar="NAME=SPEC", help="repeatable; SPEC is random or agent:WEIGHTS_DIR")
+    parser.add_argument("--json", help="write per-episode results here")
+    parser.add_argument("--report", help="write the markdown report here")
     args = parser.parse_args(argv)
 
-    specs = [MapSpec.parse(text, args.ticks) for text in args.maps]
-    results = evaluate(specs, args.seeds)
-    print(summarize(results))
+    if args.suite == "generated":
+        specs = generated_specs(args.tiers, args.maps_per_tier, args.ticks)
+    else:
+        specs = [MapSpec.parse(text, args.ticks) for text in args.maps]
+
+    variants = [parse_variant(text) for text in (args.variant or ["random"])]
+    results: list[EpisodeResult] = []
+    for name, spec in variants:
+        results.extend(evaluate(name, spec, specs, args.seeds))
+
+    report = build_report(results, args)
+    print(report)
+    if args.report:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(report, encoding="utf-8")
     if args.json:
         Path(args.json).write_text(json.dumps([asdict(r) for r in results], indent=2), encoding="utf-8")
     return 0
