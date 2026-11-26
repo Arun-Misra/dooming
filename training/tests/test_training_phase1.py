@@ -55,6 +55,9 @@ def test_reward_shaper_keys_doors_exploration_combat_and_exit():
         exploration_reward=0.2,
         exploration_cell_size=64.0,
         step_penalty=-0.01,
+        survival_reward=0.0,
+        pickup_reward=0.0,
+        wasted_shot_penalty=0.0,
     )
     shaper = RewardShaper(cfg, max_steps=10)
     obs0 = _make_obs(health=100.0)

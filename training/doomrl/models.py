@@ -55,6 +55,8 @@ EGO_GRID_SIZE = 31
 EGO_GRID_CHANNELS = 6  # free_space, wall, door, locked_door, enemy, item
 SPATIAL_MEM_CHANNELS = 24
 SPATIAL_MEM_GRID = 16  # 31x31 downsampled by stride-2 conv -> 16x16
+TURN_RADIANS_PER_STEP = math.radians(14.0625)
+HIDDEN_CELL_UNITS = 136.0  # 31-cell ego grid spans ~2048 units; 16-cell memory ~136/cell
 
 MODEL_CONTRACT_VERSION = "1.0.0"
 ARCHITECTURE_SPEC: dict[str, object] = {
@@ -340,6 +342,10 @@ class DoomActorCritic(nn.Module):
 
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
+        # Near-identity at init; the model opens the gate only if the warp helps.
+        self.warp_gate = nn.Parameter(
+            torch.full((1, SPATIAL_MEM_CHANNELS, 1, 1), -4.0)
+        )
         self.entity_encoder = EntityEncoder(96)
         self.vitals_encoder = VitalsEncoder(64)
         concat_dim = 128 + 96 + 96 + 64
@@ -370,6 +376,46 @@ class DoomActorCritic(nn.Module):
             ),
         )
 
+    def _warp_spatial(
+        self,
+        h_spatial: torch.Tensor,
+        prev_buttons: torch.Tensor | None,
+        vitals: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Rotate/shift ego-centric memory by the previous action.
+
+        The ConvGRU memory is ego-centric. Without this, a turn rotates the
+        world under the memory and smears every wall the agent has seen. The
+        warp is gated and starts near identity so a bad estimate can be learned
+        away instead of corrupting the state.
+        """
+        if prev_buttons is None:
+            return h_spatial
+        b = h_spatial.shape[0]
+        prev = prev_buttons.to(h_spatial.dtype).reshape(b, -1)
+        turn = (prev[:, 4] - prev[:, 5]) * TURN_RADIANS_PER_STEP
+        if vitals is None:
+            forward = prev[:, 0] - prev[:, 1]
+            right = prev[:, 3] - prev[:, 2]
+        else:
+            v = vitals.to(h_spatial.dtype).reshape(b, -1)
+            forward = v[:, 14] * 4.0 / HIDDEN_CELL_UNITS
+            right = v[:, 15] * 4.0 / HIDDEN_CELL_UNITS
+        cell = 2.0 / float(SPATIAL_MEM_GRID)
+        cos = torch.cos(turn)
+        sin = torch.sin(turn)
+        theta = torch.zeros((b, 2, 3), dtype=h_spatial.dtype, device=h_spatial.device)
+        theta[:, 0, 0] = cos
+        theta[:, 0, 1] = -sin
+        theta[:, 0, 2] = right * cell
+        theta[:, 1, 0] = sin
+        theta[:, 1, 1] = cos
+        theta[:, 1, 2] = -forward * cell
+        grid = F.affine_grid(theta, h_spatial.shape, align_corners=False)
+        warped = F.grid_sample(h_spatial, grid, align_corners=False, padding_mode="zeros")
+        gate = torch.sigmoid(self.warp_gate)
+        return h_spatial + gate * (warped - h_spatial)
+
     def _encode_static(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode non-recurrent per-step branches for flattened batch (N, ...)."""
         ray_feat = self.ray_encoder(obs["rays"])
@@ -387,6 +433,7 @@ class DoomActorCritic(nn.Module):
         obs: dict[str, torch.Tensor],
         hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
         done: torch.Tensor | None = None,
+        prev_buttons: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState, torch.Tensor]:
         """Forward pass returning (logits, value, next_hidden, fused_latent)."""
         is_seq = obs["vitals"].ndim == 3
@@ -400,6 +447,7 @@ class DoomActorCritic(nn.Module):
                 keep_b = (~done.bool()).to(h_gru.dtype)
                 h_gru = h_gru * keep_b.view(1, b, 1)
                 h_spatial = h_spatial * keep_b.view(b, 1, 1, 1)
+            h_spatial = self._warp_spatial(h_spatial, prev_buttons, obs["vitals"])
 
             ray_feat = self.ray_encoder(obs["rays"])
             spatial_feat, next_spatial = self.spatial_memory(obs["rays"], h_spatial)
@@ -438,10 +486,16 @@ class DoomActorCritic(nn.Module):
         done_bool = done.bool() if done is not None else None
         spatial_feats = []
         h_sp = h_spatial
+        vitals_seq = obs["vitals"]
         for t in range(t_len):
             if done_bool is not None and done_bool[t].any():
                 keep_sp = (~done_bool[t]).to(h_sp.dtype).view(b, 1, 1, 1)
                 h_sp = h_sp * keep_sp
+            h_sp = self._warp_spatial(
+                h_sp,
+                None if prev_buttons is None else prev_buttons[t],
+                vitals_seq[t],
+            )
             sp_t, h_sp = self.spatial_memory.step_from_stem(stem_seq[t], h_sp)
             spatial_feats.append(sp_t)
         spatial_seq = torch.stack(spatial_feats, dim=0)  # (T, B, 96)
@@ -477,6 +531,7 @@ class DoomActorCritic(nn.Module):
         obs: dict[str, torch.Tensor],
         hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
         done: torch.Tensor | None = None,
+        prev_buttons: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState]:
         """Forward pass for single-step (B, ...) or sequence (T, B, ...) observations.
 
@@ -485,8 +540,12 @@ class DoomActorCritic(nn.Module):
             hidden: `RecurrentState(gru, spatial)` or None (defaults to zeros).
             done: optional bool/float episode-reset mask of shape (B,) or (T, B).
                   When True at step t, both recurrent states entering step t are zeroed.
+            prev_buttons: optional (B, 9) or (T, B, 9) previous action, used to
+                  rotate/translate the ego-centric spatial memory.
         """
-        logits, value, next_hidden, _ = self.encode_with_latent(obs, hidden=hidden, done=done)
+        logits, value, next_hidden, _ = self.encode_with_latent(
+            obs, hidden=hidden, done=done, prev_buttons=prev_buttons
+        )
         return logits, value, next_hidden
 
     @torch.no_grad()
@@ -496,9 +555,12 @@ class DoomActorCritic(nn.Module):
         hidden: RecurrentState | tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         deterministic: bool = False,
+        prev_buttons: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, np.ndarray, torch.Tensor, torch.Tensor, RecurrentState]:
         """Sample or pick greedy macro-action for single-step batch (B, ...)."""
-        logits, value, next_hidden = self.forward(obs, hidden=hidden)
+        logits, value, next_hidden = self.forward(
+            obs, hidden=hidden, prev_buttons=prev_buttons
+        )
         dist = Categorical(logits=logits)
         action_idx = logits.argmax(dim=-1) if deterministic else dist.sample()
         log_prob = dist.log_prob(action_idx)
