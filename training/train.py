@@ -152,6 +152,7 @@ class TrainConfig:
     replay_mix: float = 0.25
     start_stage: int = 0
     curiosity: bool = False
+    freeze_backbone: bool = False
 
 
 def resolve_device(requested: str = "auto") -> str:
@@ -467,6 +468,10 @@ def run_ppo_training(
     )
 
     model = DoomActorCritic(use_depth=config.use_depth)
+    if config.freeze_backbone:
+        for name, param in model.named_parameters():
+            if not (name.startswith("policy_head") or name.startswith("value_head")):
+                param.requires_grad_(False)
     trainer = RecurrentPPO(model, ppo_cfg, device=device, curiosity=curiosity)
     int_coef_start = curiosity.config.int_coef if curiosity is not None else 0.0
     int_coef_final = curiosity.config.int_coef_final if curiosity is not None else 0.0
@@ -816,6 +821,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-name", default=None, help="Optional run subdirectory name")
     parser.add_argument("--render-buffers", action="store_true", default=False, help="Enable RGB/depth rendering")
     parser.add_argument("--use-depth", action="store_true", default=False, help="Enable DepthEncoder in DoomActorCritic")
+    parser.add_argument("--freeze-backbone", action="store_true", default=False, help="Freeze encoders/GRU; train only policy/value heads")
     parser.add_argument("--dummy-vec", action="store_true", default=False, help="Use in-process DummyVecEnv")
     parser.add_argument("--dry-run", action="store_true", default=False, help="Use synthetic env without doom_env")
     parser.add_argument("--log-interval", type=int, default=256, help="Steps between rollout mode log entries")
@@ -888,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
         replay_mix=args.replay_mix,
         start_stage=args.start_stage,
         curiosity=args.curiosity,
+        freeze_backbone=args.freeze_backbone,
     )
     if config.mode == "rollout":
         summary = run_phase1_rollout(config)

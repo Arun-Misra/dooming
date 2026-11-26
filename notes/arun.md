@@ -250,3 +250,13 @@ session, and complete the phase report before opening the phase PR to `dev`.
   camped at locked doors, so it is disabled for the next run.
 - New run `run_balanced_explore_ft`: resume maps383, 40 envs, 500 maps, 200k
   steps, lr 5e-5; exploration cap 1.5 -> 5.0 (83 cells) and kill reward 2 -> 3.
+- Warp-gate inference experiment (manual weight edit, no retrain): learned gate
+  ~0.49 gives 25 cells/4-map; gate 0.98 gives 18; gate 0.02 gives 28 (combat
+  61 vs 37, gauntlet 21 vs 30). Within one-map noise; baseline kept unless the
+  2-map/tier suite says otherwise.
+- Stochastic maps383 (temp 1.0): 48 cells/4-map but 110 damage and early deaths;
+  deterministic: 25 cells, 14 damage, survives to cap. Added `--temperature`
+  and a sampling temperature to `submission/model.py`; evaluating 0.7.
+- Full test suite: 96 passed.
+- Submission currently holds the maps383 fallback export; validate.py PASS
+  (init 6.5 s, p50 6.7 ms, p99 21.4 ms, GPU 171 MB).

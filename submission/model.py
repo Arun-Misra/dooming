@@ -459,6 +459,7 @@ class DoomPolicy(nn.Module):
         norm_stats: dict[str, Any] | None = None,
         deterministic: bool = True,
         prev_buttons: np.ndarray | None = None,
+        temperature: float = 1.0,
     ) -> tuple[np.ndarray, RecurrentState]:
         """Single-observation inference returning (MultiBinary(9), next_hidden)."""
         device = next(self.parameters()).device
@@ -472,6 +473,8 @@ class DoomPolicy(nn.Module):
             prev_buttons, dtype=torch.float32, device=device
         ).unsqueeze(0)
         logits, _, next_hidden = self.forward(enc, hidden=hidden, prev_buttons=prev_t)
+        if temperature != 1.0:
+            logits = logits / max(1e-3, float(temperature))
         if deterministic:
             idx = int(logits.argmax(dim=-1).item())
         else:
