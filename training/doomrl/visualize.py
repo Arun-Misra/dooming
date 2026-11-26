@@ -40,8 +40,8 @@ HIT_COLORS = {
 }
 
 
-def write_png(path: Path, image: np.ndarray) -> None:
-    """Minimal RGB/greyscale PNG writer (8-bit, no filtering)."""
+def png_bytes(image: np.ndarray) -> bytes:
+    """Encode an RGB/greyscale array as an 8-bit PNG (no filtering)."""
     img = np.ascontiguousarray(image)
     if img.dtype != np.uint8:
         img = np.clip(img, 0, 255).astype(np.uint8)
@@ -65,7 +65,12 @@ def write_png(path: Path, image: np.ndarray) -> None:
     png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(raw, 6))
     png += chunk(b"IEND", b"")
-    path.write_bytes(png)
+    return png
+
+
+def write_png(path: Path, image: np.ndarray) -> None:
+    """Minimal RGB/greyscale PNG writer (8-bit, no filtering)."""
+    Path(path).write_bytes(png_bytes(image))
 
 
 def ray_occupancy(rays: dict, size: int = 256) -> np.ndarray:
