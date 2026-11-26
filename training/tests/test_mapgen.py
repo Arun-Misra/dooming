@@ -1,4 +1,4 @@
-"""Phase 1–2 mapgen tests and ViZDoom spike test.
+"""Phase 1–3 mapgen tests and ViZDoom spike test.
 
 Direct layout/WAD/batch tests always run (even when `vizdoom` / `doom_env` are
 unavailable); engine-dependent tests skip cleanly via `pytest.importorskip`.
@@ -16,9 +16,12 @@ import pytest
 
 from training.mapgen.batch import (
     EVAL_SEED_BASE,
+    FROZEN_SUITE_VERSION,
     HELD_OUT_SEEDS,
     generate_batch,
     generate_eval_suite,
+    generate_frozen_suite,
+    verify_manifest,
 )
 from training.mapgen.layout import (
     THING_BLUE_KEYCARD,
@@ -34,6 +37,7 @@ from training.mapgen.wad import (
     NO_SIDEDEF,
     SPECIAL_DOOR,
     SPECIAL_EXIT_SWITCH,
+    THING_FLAG_AMBUSH,
     write_wad,
 )
 
@@ -112,23 +116,44 @@ def test_all_tiers_generate_valid_solvable_layouts(tier: str, seed: int):
         )
         assert ew or ns
 
-    locked_sids = {d.sector_id for d in layout.doors if d.locked is not None}
-    reached_without_key = _bfs(layout.grid, spawn_cell, locked_sids)
-    reached_with_key = _bfs(layout.grid, spawn_cell, set())
-    assert exit_cell in reached_with_key
+    locked_doors = [d for d in layout.doors if d.locked is not None]
+    locked_sids = {d.sector_id for d in locked_doors}
+    reached_no_keys = _bfs(layout.grid, spawn_cell, locked_sids)
+    reached_all = _bfs(layout.grid, spawn_cell, set())
+    assert exit_cell in reached_all
 
-    if tier in ("progression", "gauntlet"):
-        assert len(locked_sids) == 1
-        assert exit_cell not in reached_without_key
+    if tier == "progression":
+        assert len(locked_doors) == 1
+        assert exit_cell not in reached_no_keys
         key_color = layout.meta["key_color"]
         assert key_color in KEY_SPECS
-        expected_key_thing = KEY_SPECS[key_color].thing_type
-        keys = [t for t in layout.things if t.thing_type == expected_key_thing]
+        keys = [t for t in layout.things if t.thing_type == KEY_SPECS[key_color].thing_type]
         assert len(keys) == 1
-        assert layout.meta["key_cell"] in reached_without_key
+        assert layout.meta["key_cell"] in reached_no_keys
+    elif tier == "gauntlet":
+        assert len(locked_doors) == 2
+        key_colors = layout.meta["key_colors"]
+        key_cells = layout.meta["key_cells"]
+        assert len(key_colors) == 2 and len(set(key_colors)) == 2
+        assert len(key_cells) == 2
+        # Stage 1: only key 1 is reachable without keys
+        assert key_cells[0] in reached_no_keys
+        assert key_cells[1] not in reached_no_keys
+        assert exit_cell not in reached_no_keys
+        # Stage 2: unlocking door 1 reaches key 2, but exit still requires door 2
+        reached_after_lock1 = _bfs(layout.grid, spawn_cell, {locked_doors[1].sector_id})
+        assert key_cells[1] in reached_after_lock1
+        assert exit_cell not in reached_after_lock1
+        # Ambush enemies + scarce pickups check
+        enemies = [t for t in layout.things if t.role == "enemy"]
+        ambushers = [t for t in enemies if t.ambush]
+        pickups = [t for t in layout.things if t.role in ("health", "ammo")]
+        assert len(enemies) >= 6
+        assert len(ambushers) >= 3
+        assert len(pickups) <= 2
     else:
         assert not locked_sids
-        assert exit_cell in reached_without_key
+        assert exit_cell in reached_no_keys
 
 
 @pytest.mark.parametrize("tier", TIERS)
@@ -185,10 +210,16 @@ def test_write_wad_binary_structure(tmp_path: Path, tier: str):
 
     assert all(deg % 2 == 0 for deg in one_sided_deg.values())
     assert specials[SPECIAL_EXIT_SWITCH] == 1
-    if tier in ("progression", "gauntlet"):
+    if tier == "progression":
         key_spec = KEY_SPECS[layout.meta["key_color"]]
         assert any(t[3] == key_spec.thing_type for t in things)
         assert specials[key_spec.door_special] == 2
+    elif tier == "gauntlet":
+        for kcolor in layout.meta["key_colors"]:
+            key_spec = KEY_SPECS[kcolor]
+            assert any(t[3] == key_spec.thing_type for t in things)
+            assert specials[key_spec.door_special] == 2
+        assert any((t[4] & THING_FLAG_AMBUSH) != 0 for t in things)
 
 
 def test_domain_randomisation_keys_wings_and_themes(tmp_path: Path):
@@ -211,7 +242,6 @@ def test_domain_randomisation_keys_wings_and_themes(tmp_path: Path):
     assert len(seen_ceilings) >= 2
     assert len(seen_lights) >= 3
 
-    # Verify explicit key_color override writes matching door special & texture
     for color in KEY_COLORS:
         lay = generate_layout("progression", seed=5, key_color=color)
         wad_path = write_wad(lay, tmp_path / f"key_{color}.wad")
@@ -237,10 +267,12 @@ def test_batch_and_held_out_eval_suite(tmp_path: Path):
     assert (train_dir / "manifest.json").is_file()
     train_manifest = json.loads((train_dir / "manifest.json").read_text(encoding="utf-8"))
     assert train_manifest["split"] == "train"
+    assert train_manifest["suite_version"] == FROZEN_SUITE_VERSION
     assert train_manifest["count"] == 15
     for rec in train_records:
         assert Path(rec.wad_path).is_file()
         assert rec.seed < EVAL_SEED_BASE
+        assert len(rec.sha256) == 64
 
     eval_records = generate_eval_suite(eval_dir, seeds_per_tier=3, workers=1)
     assert len(eval_records) == 3 * len(TIERS)
@@ -251,10 +283,28 @@ def test_batch_and_held_out_eval_suite(tmp_path: Path):
     eval_seeds = {r.seed for r in eval_records}
     assert train_seeds.isdisjoint(eval_seeds)
 
-    # Collision with held-out seeds must be rejected for train batches
     sample_eval_seed = HELD_OUT_SEEDS["warmup"][0]
     with pytest.raises(ValueError, match="collides"):
         generate_batch(tmp_path / "bad", count=1, seed_start=sample_eval_seed)
+
+
+def test_frozen_suite_and_sha256_verification(tmp_path: Path):
+    frozen_dir = tmp_path / "frozen"
+    suite = generate_frozen_suite(frozen_dir, train_count=10, eval_seeds_per_tier=2, workers=2)
+    assert len(suite["train"]) == 10
+    assert len(suite["eval"]) == 2 * len(TIERS)
+    assert (frozen_dir / "suite_summary.json").is_file()
+
+    ok, errors = verify_manifest(frozen_dir / "train" / "manifest.json")
+    assert ok and errors == []
+    ok_eval, errors_eval = verify_manifest(frozen_dir / "eval" / "manifest.json")
+    assert ok_eval and errors_eval == []
+
+    # Corrupting one WAD must be caught by verify_manifest
+    first_wad = Path(suite["train"][0].wad_path)
+    first_wad.write_bytes(first_wad.read_bytes() + b"\x00")
+    ok_bad, errors_bad = verify_manifest(frozen_dir / "train" / "manifest.json")
+    assert not ok_bad and len(errors_bad) == 1
 
 
 def test_tier3_map_loads_and_exposes_semantics(tmp_path: Path):

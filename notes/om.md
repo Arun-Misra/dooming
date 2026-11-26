@@ -68,13 +68,29 @@ session, and complete the phase report before opening the phase PR to `dev`.
 ## Phase 3 — Tier-4 gauntlet & map suite freeze
 
 **Log**
--
+- Rebased `om` onto `origin/dev` (`bc5b8b6`, containing all Phase 2 PRs).
+- Implemented Tier-4 `gauntlet` enhancements in `training/mapgen/layout.py` and `wad.py`:
+  - **Multi-lock progression** (`_attach_locked_wings` with `n_locks=2`): two chained wings on a randomized border (`N`/`S`/`E`/`W`) with two distinct keycard colors (`key1` in main maze -> `locked_door_1` -> Wing 1 containing `key2` -> `locked_door_2` -> Wing 2 exit chamber).
+  - **Ambushes**: added `ambush: bool = False` on `ThingSpec` mapped to Doom `THING_FLAG_AMBUSH = 0x0008` in `wad.py`, placing ambush guards flanking Wing 1/Wing 2 entrances and in main-maze ambush spots (`min_ambush = 5` across 100 gauntlets).
+  - **Scarce resources**: `gauntlet` caps non-weapon health/ammo pickups (`1`–`2`) while keeping `6`+ enemies.
+- Optimized generation performance:
+  - Replaced quadratic component-connection loop in `_connect_all_walkable` with $O(H \cdot W)$ multi-source BFS.
+  - Pre-allocated `bytearray` lump buffers with compiled `struct.Struct` + `@lru_cache` `_pack_name` in `wad.py`.
+- Implemented frozen suite & integrity verification in `training/mapgen/batch.py` (`FROZEN_SUITE_VERSION = "phase3-v1"`):
+  - Added per-WAD `sha256` checksums, `key_colors`, and `ambush_enemies` to `MapRecord` and `manifest.json` (`schema_version = 2`).
+  - Added `generate_frozen_suite`, `verify_manifest`, and CLI flags `--freeze-suite` and `--verify`.
+- Expanded `training/tests/test_mapgen.py` with 2-stage gauntlet BFS lock-order checks, binary `THING_FLAG_AMBUSH` checks, and `verify_manifest` tamper-detection tests.
 
 **Phase report**
-- Done:
+- Done: Tier-4 multi-lock/ambush/scarce `gauntlet` generator, $O(H \cdot W)$ connector + `bytearray`/`Struct` WAD serialization optimization, and SHA-256 frozen map suite (`phase3-v1`).
 - Verified by:
+  - All `training/tests/test_mapgen.py` direct tests (`test_maze_generate_deterministic_and_bounded`, 25 `test_all_tiers_generate_valid_solvable_layouts` cases, 5 `test_write_wad_binary_structure` cases, `test_domain_randomisation_keys_wings_and_themes`, `test_batch_and_held_out_eval_suite`, `test_frozen_suite_and_sha256_verification`) passed via `python3`.
+  - `python3 -m training.mapgen.batch --freeze-suite --out-dir training/maps/frozen --count 500 --seeds-per-tier 10 --workers 4`: generated `550` maps (`500` train + `50` eval) + SHA-256 manifests in `0.86s` (`643 maps/s`); `gauntlet` (100 maps): max `15` sectors, `2` locked doors each, `min_ambush = 5`, `max_pickups = 3`.
+  - `--verify` passed on both `train/manifest.json` and `eval/manifest.json` (`{"ok": true, "errors": []}`).
 - Blocked / risks:
+  - `env/` (`doom-env`) is still absent from the repository checkout, and `uv`/`pytest`/`vizdoom` are not installed locally, so live `doom_env` testing and `validate.py` remain unrun locally.
 - Carried into phase 4:
+  - Final map suite freeze/regeneration docs in `notes/om.md` / `training/mapgen/` README if needed for release.
 
 ---
 
