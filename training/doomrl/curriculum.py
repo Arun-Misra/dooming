@@ -56,19 +56,13 @@ def scaled_stage_gates(total_steps: int) -> tuple[StageGate, ...]:
         "exploration": 0.05,
         "progression": 0.20,
     }
-    floors = {
-        "warmup": 20_000,
-        "combat": 30_000,
-        "exploration": 50_000,
-        "progression": 150_000,
-    }
     gates: list[StageGate] = []
     for gate in default_stage_gates():
         if gate.stage in fractions:
             gate = StageGate(
                 stage=gate.stage,
                 min_steps=gate.min_steps,
-                max_steps=max(floors[gate.stage], int(total * fractions[gate.stage])),
+                max_steps=max(1_000, int(total * fractions[gate.stage])),
                 target_exit_rate=gate.target_exit_rate,
                 target_mean_return=gate.target_mean_return,
             )
