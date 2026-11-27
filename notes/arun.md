@@ -381,3 +381,13 @@ session, and complete the phase report before opening the phase PR to `dev`.
   being generated as GIF/MP4/contact sheets for visual inspection.
 - Submission remains RGB3-combat (tier 1: 25% exits, 44 cells, 4.2 kills,
   0 damage), validate PASS, pushed b202f3c.
+## All-tier persistent-map result (2026-11-27)
+- gmap_all trained on combat+exploration+progression (94,174 samples, CE
+  0.414). Held-out: combat 0/4 (53 cells), exploration 0/4 (63), progression
+  0/4 (59), gauntlet 0/4 (68). No exits; the joint head also lost the combat
+  exit. Per-tier gmap heads were also 0 exits.
+- Exploration temperature A/B: 0.5 -> 41 cells, 0.7 -> 68 (scenario), 0.9 -> 54.
+  0.7 remains the best partial-progress setting; hesitation is model uncertainty,
+  not removable by temperature alone.
+- Exact video checkpoint preserved: training/video_models/rgb3_combat_scenario.pt,
+  SHA256 B8CD...6D06, identical to submission/weights/policy.pt; pushed.
