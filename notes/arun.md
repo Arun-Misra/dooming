@@ -437,3 +437,21 @@ Training CE: gmap2cep 0.365, gmap3 0.0192. Lower CE is worse held-out:
 120 epochs memorise the teacher's trajectories and collapse on unseen maps
 (the recorder shows 17-20 map cells visited in 525 decisions, and combat dies
 at step 79). The usable regime is short training (CE ~0.3), not the last epoch.
+## Final persistent-map attempt with the corrected code (gmap6)
+Collected 15 maps/tier with ent+thick (verified X=(N,544), wall mean 0.0191 vs
+0.0074 thin, door mean 0.0017 vs 0.0001 thin: the door signal is now 17x
+stronger and actually present). Trained 8 epochs (CE 0.238) + 2 smooth epochs
+(KL 0.348 -> 0.255) from the gmap2cep base.
+
+Held-out (4 maps/tier, 2100 ticks, temp 0.7):
+| tier | exit | cells | kills | damage |
+| combat | 0% | 32 | 3.0 | 42 |
+| exploration | 0% | 56 | 2.2 | 38 |
+| progression | 0% | 41 | 2.5 | 35 |
+| gauntlet | 0% | 46 | 2.0 | 13 |
+This is worse than the currently submitted RGB3 policy (25% exit / 44 cells
+combat, 68 exploration, 45 progression, 66 gauntlet). Combined with gmap2cep
+and the overfit gmap3 run, the conclusion is consistent: distilling the BFS
+expert into a policy that sees only local observations plus a self-built map
+does not transfer to unseen maps, regardless of map channels, skip features,
+class weighting, smoothness, or training length.
