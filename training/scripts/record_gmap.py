@@ -42,9 +42,15 @@ def map_panel(gmap: np.ndarray, pose: np.ndarray, size: int = 360) -> np.ndarray
     cy = int(round(n / 2.0 + y / 96.0))
     if 0 <= cx < n and 0 <= cy < n:
         img[max(0, cy - 1):cy + 2, max(0, cx - 1):cx + 2] = SELF
+    # zoom to a 48-cell window around the agent: the map is mostly empty, so a
+    # full-map view renders as a few pixels
+    view = 48
+    half_v = view // 2
+    x0 = min(max(0, cx - half_v), n - view)
+    y0 = min(max(0, cy - half_v), n - view)
+    img = img[y0:y0 + view, x0:x0 + view]
     t = torch.as_tensor(img).permute(2, 0, 1).unsqueeze(0).float()
-    # dilate so a single 96-unit cell is actually visible in the video
-    t = F.max_pool2d(t, 5, stride=1, padding=2)
+    t = F.max_pool2d(t, 3, stride=1, padding=1)
     t = F.interpolate(t, size=(size, size), mode="nearest")
     return t[0].permute(1, 2, 0).byte().numpy()
 
