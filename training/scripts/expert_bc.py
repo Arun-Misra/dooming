@@ -374,7 +374,7 @@ def train_bc(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
     payload = {
         "model_state_dict": model.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_channels": 6, "gmap_pool": 6,
                           "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
@@ -414,17 +414,6 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
     R = torch.as_tensor(data["R"], dtype=torch.uint8, device=dev)
     y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
-    # Rebuild the head for the stored feature width: 256 (frozen GRU) or
-    # 448 = GRU + ray encoder + vitals encoder when the skip connection is used.
-    in_dim = int(X.shape[1]) + 128
-    if int(policy.gmap_head[0].in_features) != in_dim:
-        policy.gmap_head = torch.nn.Sequential(
-            torch.nn.Linear(in_dim, 256),
-            torch.nn.ReLU(),
-            torch.nn.Linear(256, len(MACRO_ACTION_NAMES)),
-        ).to(dev)
-        for param in policy.gmap_head.parameters():
-            param.requires_grad_(True)
     opt = torch.optim.Adam(
         list(policy.rgb_encoder.parameters()) + list(policy.rgb_head.parameters()), lr=lr
     )
@@ -452,7 +441,7 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     payload = {
         "model_state_dict": policy.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_channels": 6, "gmap_pool": 6,
                           "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
@@ -638,7 +627,7 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
             "model_state_dict": {k: v.detach().clone() for k, v in policy.state_dict().items()},
             "model_config": {"use_depth": False, "hidden_dim": 256,
                              "num_actions": len(MACRO_ACTION_NAMES),
-                             "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                             "gmap_channels": 6, "gmap_pool": 6,
                              "gmap_skip": bool(X.shape[1] > 256),
                              "gmap_ent": bool(X.shape[1] >= 544),
                              "gmap_thick": bool(gmap_thick)},
@@ -839,7 +828,7 @@ def online_bc(map_dir: str, out_dir: str, base: str, *, max_maps: int = 0,
     payload = {
         "model_state_dict": model.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_channels": 6, "gmap_pool": 6,
                           "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
@@ -925,7 +914,8 @@ def main() -> int:
             parser.error("--maps is required with --collect-gmap")
         collect_gmap(args.maps, args.data, args.base, ticks=args.ticks,
                      max_maps=args.max_maps, start_index=args.start_index,
-                     device=args.device)
+                     device=args.device, gmap_ent=args.gmap_ent,
+                     gmap_thick=args.gmap_thick)
         return 0
     if args.train_gmap:
         train_gmap(args.data, args.out, args.base, epochs=args.epochs,

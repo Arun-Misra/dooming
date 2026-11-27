@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 $deadline = (Get-Date).AddMinutes(25)
 while ((Get-Date) -lt $deadline) {

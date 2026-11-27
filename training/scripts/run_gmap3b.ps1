@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 & uv run python -m training.scripts.expert_bc --train-gmap --data training/data/gmap3b_all.npz --out training/runs/gmap3_all --base training/runs/gmap2_cep/policy.pt --epochs 120 --lr 3e-4 --class-weight none --smooth 0.3 --smooth-epochs 6 --save-every 100 --device cuda *> training/reports/gmap3b_train.log
 Get-Content training/reports/gmap3b_train.log -Tail 5

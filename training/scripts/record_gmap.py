@@ -19,8 +19,8 @@ import torch
 import torch.nn.functional as F
 
 
-TRAIL = (30, 110, 210)
-WALL = (205, 205, 205)
+TRAIL = (40, 140, 255)
+WALL = (230, 230, 230)
 DOOR = (235, 195, 0)
 LOCKED = (235, 45, 45)
 ENEMY = (235, 0, 235)
@@ -43,6 +43,8 @@ def map_panel(gmap: np.ndarray, pose: np.ndarray, size: int = 360) -> np.ndarray
     if 0 <= cx < n and 0 <= cy < n:
         img[max(0, cy - 1):cy + 2, max(0, cx - 1):cx + 2] = SELF
     t = torch.as_tensor(img).permute(2, 0, 1).unsqueeze(0).float()
+    # dilate so a single 96-unit cell is actually visible in the video
+    t = F.max_pool2d(t, 5, stride=1, padding=2)
     t = F.interpolate(t, size=(size, size), mode="nearest")
     return t[0].permute(1, 2, 0).byte().numpy()
 
@@ -77,7 +79,7 @@ def main() -> int:
     if out.suffix.lower() == ".gif":
         cmd += ["-loop", "0", str(out)]
     else:
-        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart", str(out)]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-preset", "ultrafast", "-threads", "1", "-movflags", "+faststart", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
     steps = 0

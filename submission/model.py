@@ -496,8 +496,9 @@ class DoomPolicy(nn.Module):
         # Turn is commanded, not observed, so integrate the button edge with the
         # same radians/decision the actuator actually produces.
         heading = pose[:, 2] + (prev[:, 4] - prev[:, 5]) * TURN_RADIANS_PER_STEP
-        x = pose[:, 0] + (vf * torch.cos(heading) - vr * torch.sin(heading)) * 4.0
-        y = pose[:, 1] + (vf * torch.sin(heading) + vr * torch.cos(heading)) * 4.0
+        # inverse of sensors.ego_rotate: vx = fwd*cos + right*sin, vy = fwd*sin - right*cos
+        x = pose[:, 0] + (vf * torch.cos(heading) + vr * torch.sin(heading)) * 4.0
+        y = pose[:, 1] + (vf * torch.sin(heading) - vr * torch.cos(heading)) * 4.0
 
         # Enemies move, so their marks fade; walls, doors, keys and the trail persist.
         gmap[:, 4].mul_(0.85)
@@ -512,6 +513,25 @@ class DoomPolicy(nn.Module):
         rays = obs["rays"]
         dist = rays[:, 0, :]
         hit = rays[:, 1:, :].argmax(dim=1)
+
+        # Clear door marks along every ray that now reaches past them (an opened door
+        # stops being an obstacle) and clear the item under the agent (picked up).
+        _k = 6
+        _t = torch.linspace(0.15, 0.95, _k, device=dev).view(1, 1, _k)
+        _ang = (torch.arange(64, device=dev, dtype=torch.float32)
+                * (2.0 * math.pi / 64.0)).unsqueeze(0) + heading.unsqueeze(1)
+        _reach = (dist * 1024.0).unsqueeze(2)
+        _px = x.unsqueeze(1).unsqueeze(2) + torch.cos(_ang).unsqueeze(2) * _reach * _t
+        _py = y.unsqueeze(1).unsqueeze(2) + torch.sin(_ang).unsqueeze(2) * _reach * _t
+        _pcx = (half + _px / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        _pcy = (half + _py / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        _pflat = (_pcy * n + _pcx).reshape(batch, -1)
+        _zero = torch.zeros_like(_pflat, dtype=gmap.dtype)
+        for _ch in (2, 3):
+            gmap[:, _ch].reshape(batch, -1).scatter_(1, _pflat, _zero)
+        gmap[:, 5].reshape(batch, -1).scatter_(
+            1, self_flat, torch.zeros_like(self_flat, dtype=gmap.dtype)
+        )
         idx = torch.arange(64, device=dev, dtype=torch.float32)
         ang = idx * (2.0 * math.pi / 64.0)
         ang = ang.unsqueeze(0) + heading.unsqueeze(1)

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 # wait for every gmap3 collector to exit (avoids reading a half-written npz)
 $deadline = (Get-Date).AddMinutes(20)

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 & uv run python training/scripts/merge_gmap2.py --tiers combat,exploration,progression --out gmap2_cep `
     2>&1 | Tee-Object -FilePath training/reports/gmap2_cep_merge.log

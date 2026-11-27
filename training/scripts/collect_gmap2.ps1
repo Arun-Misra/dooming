@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 $uv = 'C:\Users\kanha\AppData\Local\Programs\Python\Python310\Scripts\uv.exe'
 $procs = @()
 foreach ($tier in 'combat', 'exploration', 'progression', 'gauntlet') {

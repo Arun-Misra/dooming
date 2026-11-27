@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 $evals = @()
 foreach ($tier in 'combat', 'exploration', 'progression', 'gauntlet') {
     $a = @(

@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Continue'
-Set-Location 'C:\Users\kanha\Downloads\Prii\devforge-doom-template'
+Set-Location (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 
 # 1. wait for the 16 collectors (their driver prints a marker when all are done)
 $deadline = (Get-Date).AddMinutes(25)
