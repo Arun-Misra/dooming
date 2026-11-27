@@ -511,3 +511,23 @@ exploration, 2/4 progression, 0/4 gauntlet), the remaining gap is test-time
 global planning, which needs an RL/frontier-subgoal run measured in hours, not
 the minutes left in this window.
 FINAL SUBMISSION: RGB3, temp 0.7, sha B8CD...6D06, validate PASS.
+## PPO planner run to completion + held-out evaluation (gmap line closed)
+Earlier PPO attempts exited immediately because the resumed global_step already
+exceeded --total-steps. With --total-steps 420000 from the 384k checkpoint the run
+actually advanced 36,352 new steps at 83 sps (8 envs):
+  episodes 72, exits 2, deaths 12, mean_length 71.4,
+  reward_total_return_mean +0.868 (kill 0.833, explore 0.140, weapon 0.15,
+  time -0.205, attack -0.05).
+So PPO does learn and does produce exits on its training maps.
+
+Held-out (ckpt_420352.pt, 4 maps/tier, 2100 ticks, T=0.7):
+| tier | exit | cells | kills | damage | raw |
+| combat | 0% | 25 | 2.5 | 88 | -0.25 |
+| exploration | 0% | 34 | 1.0 | 12 | 0.10 |
+| progression | 0% | 36 | 2.0 | 63 | -0.30 |
+| gauntlet | 0% | 50 | 1.5 | 61 | -0.10 |
+Still zero exits on tiers 2-4, and worse than RGB3 everywhere (RGB3: 25% exit/44,
+68, 45, 66). 36k steps is far too few to close a gap this size; the training-map
+exits (2/72) do not transfer.
+
+FINAL: submission stays RGB3 (sha B8CD...6D06), temp 0.7, validate PASS.
