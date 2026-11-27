@@ -545,3 +545,18 @@ Tiers 2-4 still zero. The trainer only wrote best.pt (no interval checkpoints
 matched ckpt_*.pt), so mid-run snapshots are limited; at 106 sps the remaining
 ~490k steps to the 1M target need ~77 more minutes.
 FINAL SO FAR: submission stays RGB3 (sha B8CD...6D06), validate PASS.
+## Checkpoint cadence bug + probe at 435k
+`--save-interval` is measured in PPO *updates* (default 10), not steps
+(train.py: `should_save = update_idx % save_interval == 0`). Passing 25000 meant
+no mid-run checkpoint was ever written, which is why every probe saw the same
+stale best.pt. Restarted from ckpt_420352.pt with --save-interval 10; checkpoints
+now appear every ~10k steps (425472, 435712, ... at ~125 steps/s).
+
+Probe of ckpt_435712 (4 maps/tier, 2100 ticks, T=0.7):
+| tier | exit | cells | kills | damage | raw |
+| exploration | 0/4 | 40 | 0.8 | 73 | -0.17 |
+| progression | 0/4 | 40 | 0.8 | 53 | -0.18 |
+Training: 205 episodes, 2 exits, curriculum_exit_rate 0.0. The RL policy is
+getting worse on held-out (more damage, earlier deaths) rather than better, so
+more steps at these reward settings are unlikely to produce a tier-2/3/4 exit.
+Submission unchanged: RGB3 (sha B8CD...6D06), temp 0.7, validate PASS.
