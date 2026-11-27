@@ -228,3 +228,5 @@ _vizdoom.ini
 training/maps/
 training/runs/
 training/data/
+training/report/
+training/reports/

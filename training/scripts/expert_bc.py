@@ -374,7 +374,8 @@ def train_bc(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
     payload = {
         "model_state_dict": model.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_mlp_head": bool(use_mlp),
@@ -413,6 +414,17 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
     R = torch.as_tensor(data["R"], dtype=torch.uint8, device=dev)
     y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
+    # Rebuild the head for the stored feature width: 256 (frozen GRU) or
+    # 448 = GRU + ray encoder + vitals encoder when the skip connection is used.
+    in_dim = int(X.shape[1]) + 128
+    if int(policy.gmap_head[0].in_features) != in_dim:
+        policy.gmap_head = torch.nn.Sequential(
+            torch.nn.Linear(in_dim, 256),
+            torch.nn.ReLU(),
+            torch.nn.Linear(256, len(MACRO_ACTION_NAMES)),
+        ).to(dev)
+        for param in policy.gmap_head.parameters():
+            param.requires_grad_(True)
     opt = torch.optim.Adam(
         list(policy.rgb_encoder.parameters()) + list(policy.rgb_head.parameters()), lr=lr
     )
@@ -440,7 +452,8 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     payload = {
         "model_state_dict": policy.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_rgb": True,
@@ -453,7 +466,8 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
 
 
 def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
-                 max_maps: int = 0, start_index: int = 0, device: str = "cuda") -> dict:
+                 max_maps: int = 0, start_index: int = 0, device: str = "cuda",
+                 gmap_ent: bool = False, gmap_thick: bool = False) -> dict:
     """Collect (gru feature, persistent global map image, expert action)."""
     import importlib.util
     import sys
@@ -474,9 +488,28 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
     _load_matching(policy, ckpt["model_state_dict"])
     policy.to(dev).eval()
     policy.use_gmap = True
+    policy.gmap_skip = True
+    policy.gmap_ent = gmap_ent
+    policy.gmap_thick = gmap_thick
+    # the rollout head must accept whatever feature layout we are recording
+    _in = 256 + 128 + 128 + 64 + (96 if gmap_ent else 0)
+    if int(policy.gmap_head[0].in_features) != _in:
+        policy.gmap_head = torch.nn.Sequential(
+            torch.nn.Linear(_in, 256), torch.nn.ReLU(),
+            torch.nn.Linear(256, len(MACRO_ACTION_NAMES)),
+        ).to(dev)
     captured: dict[str, torch.Tensor] = {}
     handle = policy.gmap_head.register_forward_hook(
         lambda _m, inputs, _o: captured.__setitem__("h", inputs[0][:, :256].detach())
+    )
+    handle_r = policy.ray_encoder.register_forward_hook(
+        lambda _m, _i, o: captured.__setitem__("r", o.detach())
+    )
+    handle_v = policy.vitals_encoder.register_forward_hook(
+        lambda _m, _i, o: captured.__setitem__("v", o.detach())
+    )
+    handle_e = policy.entity_encoder.register_forward_hook(
+        lambda _m, _i, o: captured.__setitem__("e", o.detach())
     )
     maps = sorted(Path(map_dir).glob("*.wad"))
     if start_index > 0:
@@ -504,7 +537,14 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                         _, _, hidden = policy(enc, hidden, prev_buttons=prev_t)
                     if hidden.gmap is not None:
                         G.append(hidden.gmap.squeeze(0).byte().cpu().numpy())
-                        X.append(captured["h"].squeeze(0).float().cpu().numpy())
+                        blocks = [
+                            captured["h"].squeeze(0).float().cpu().numpy(),
+                            captured["r"].squeeze(0).float().cpu().numpy(),
+                            captured["v"].squeeze(0).float().cpu().numpy(),
+                        ]
+                        if gmap_ent:
+                            blocks.append(captured["e"].squeeze(0).float().cpu().numpy())
+                        X.append(np.concatenate(blocks))
                         y.append(action)
                     buttons = macro_to_buttons(action)
                     prev = buttons.astype(np.float32)
@@ -520,6 +560,9 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                 print(f"gmap {i+1}/{len(maps)} {path.name} exits={exits} samples={len(y)}", flush=True)
     finally:
         handle.remove()
+        handle_r.remove()
+        handle_v.remove()
+        handle_e.remove()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, X=np.asarray(X, np.float32), G=np.asarray(G, np.uint8), y=np.asarray(y, np.int64))
@@ -531,7 +574,8 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
 def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
                lr: float = 5e-4, device: str = "cuda",
                class_weight: str = "balanced", dither_scale: float = 1.0,
-               smooth: float = 0.0, smooth_epochs: int = 0) -> dict:
+               smooth: float = 0.0, smooth_epochs: int = 0,
+               save_every: int = 0, gmap_thick: bool = False) -> dict:
     """Train the persistent-map encoder/head on [gru feature, global map]."""
     import importlib.util
     import sys
@@ -559,6 +603,17 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
     X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
     G_np = np.ascontiguousarray(data["G"], dtype=np.uint8)
     y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
+    # Rebuild the head for the stored feature width: 256 (frozen GRU) or
+    # 448 = GRU + ray encoder + vitals encoder when the skip connection is used.
+    in_dim = int(X.shape[1]) + 128
+    if int(policy.gmap_head[0].in_features) != in_dim:
+        policy.gmap_head = torch.nn.Sequential(
+            torch.nn.Linear(in_dim, 256),
+            torch.nn.ReLU(),
+            torch.nn.Linear(256, len(MACRO_ACTION_NAMES)),
+        ).to(dev)
+        for param in policy.gmap_head.parameters():
+            param.requires_grad_(True)
     opt = torch.optim.Adam(
         list(policy.gmap_encoder.parameters()) + list(policy.gmap_head.parameters()), lr=lr
     )
@@ -575,6 +630,25 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
             for i, name in enumerate(MACRO_ACTION_NAMES):
                 if name in ("NOOP", "BACKWARD", "BACKWARD_ATTACK"):
                     weights[i] *= dither_scale
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def _snapshot() -> dict:
+        return {
+            "model_state_dict": {k: v.detach().clone() for k, v in policy.state_dict().items()},
+            "model_config": {"use_depth": False, "hidden_dim": 256,
+                             "num_actions": len(MACRO_ACTION_NAMES),
+                             "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                             "gmap_skip": bool(X.shape[1] > 256),
+                             "gmap_ent": bool(X.shape[1] >= 544),
+                             "gmap_thick": bool(gmap_thick)},
+            "obs_norm_stats": ckpt.get("obs_norm_stats", OBS_NORM_STATS),
+            "trained": True,
+            "use_gmap": True,
+            "use_mlp_head": False,
+            "use_rgb": False,
+        }
+
     last = 0.0
     rng = np.random.default_rng(0)
     for epoch in range(1, epochs + 1):
@@ -594,6 +668,9 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
         last = total / max(1, X.shape[0])
         if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
             print(f"gmap epoch {epoch}/{epochs} ce={last:.4f}", flush=True)
+        if save_every and epoch % save_every == 0:
+            torch.save(_snapshot(), out / f"epoch{epoch:03d}.pt")
+            print(f"saved {out / f'epoch{epoch:03d}.pt'}", flush=True)
 
     # Hesitation is a temporal artefact: per-step cloning has no idea that the
     # previous decision exists, so an uncertain policy flip-flops between moving
@@ -628,19 +705,7 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
                     tot_kl += float(kl.item())
                 print(f"smooth epoch {epoch}/{smooth_epochs} ce={tot_ce/steps:.4f} "
                       f"kl={tot_kl/steps:.4f}", flush=True)
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model_state_dict": policy.state_dict(),
-        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
-        "obs_norm_stats": ckpt.get("obs_norm_stats", OBS_NORM_STATS),
-        "trained": True,
-        "use_gmap": True,
-        "use_mlp_head": False,
-        "use_rgb": False,
-    }
-    torch.save(payload, out / "policy.pt")
+    torch.save(_snapshot(), out / "policy.pt")
     summary = {"samples": int(X.shape[0]), "epochs": epochs, "ce": last, "out": str(out / "policy.pt")}
     print(json.dumps(summary), flush=True)
     return summary
@@ -774,7 +839,8 @@ def online_bc(map_dir: str, out_dir: str, base: str, *, max_maps: int = 0,
     payload = {
         "model_state_dict": model.state_dict(),
         "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
-                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL,
+                          "gmap_skip": bool(X.shape[1] > 256)},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_mlp_head": False,
@@ -804,6 +870,8 @@ def main() -> int:
     parser.add_argument("--rgb", action="store_true", help="store 60x80 RGB frames with BC samples")
     parser.add_argument("--train-rgb", action="store_true", help="train RGB adapter/head from --data")
     parser.add_argument("--collect-gmap", action="store_true", help="collect global-map BC samples")
+    parser.add_argument("--gmap-ent", action="store_true", help="include entity/key features in map BC samples")
+    parser.add_argument("--gmap-thick", action="store_true", help="thicken obstacle marks in the global map")
     parser.add_argument("--train-gmap", action="store_true", help="train global-map encoder/head")
     parser.add_argument("--online", action="store_true", help="full-model online behaviour cloning")
     parser.add_argument("--dagger", action="store_true", help="collect student rollouts with expert labels")
@@ -814,6 +882,8 @@ def main() -> int:
     parser.add_argument("--smooth", type=float, default=0.0,
                         help="weight of the consecutive-action KL smoothness penalty")
     parser.add_argument("--smooth-epochs", type=int, default=0)
+    parser.add_argument("--save-every", type=int, default=0,
+                        help="write epochNNN.pt snapshots every N epochs")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.test:
@@ -861,6 +931,7 @@ def main() -> int:
         train_gmap(args.data, args.out, args.base, epochs=args.epochs,
                class_weight=args.class_weight, dither_scale=args.dither_scale,
                smooth=args.smooth, smooth_epochs=args.smooth_epochs,
+               save_every=args.save_every, gmap_thick=args.gmap_thick,
                    lr=args.lr, device=args.device)
         return 0
     parser.error("pass --test, --collect, or --train")

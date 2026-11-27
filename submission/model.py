@@ -374,6 +374,9 @@ class DoomPolicy(nn.Module):
         num_actions: int = NUM_MACRO_ACTIONS,
         gmap_channels: int = GMAP_CHANNELS,
         gmap_pool: int = GMAP_POOL,
+        gmap_skip: bool = False,
+        gmap_ent: bool = False,
+        gmap_thick: bool = False,
     ):
         super().__init__()
         self.use_depth = use_depth
@@ -381,6 +384,9 @@ class DoomPolicy(nn.Module):
         self.num_actions = num_actions
         self.gmap_channels = gmap_channels
         self.gmap_pool = gmap_pool
+        self.gmap_skip = gmap_skip
+        self.gmap_ent = gmap_ent
+        self.gmap_thick = gmap_thick
 
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
@@ -446,8 +452,12 @@ class DoomPolicy(nn.Module):
             nn.Linear(gmap_flat, 128),
             nn.ReLU(),
         )
+        # The frozen GRU was not trained for exploration; give the map head the raw
+        # ray and vitals features so "wall close ahead" and "I hold the red key" are
+        # directly visible instead of having to survive a frozen recurrent state.
+        head_in = hidden_dim + 128 + (128 + 64 if gmap_skip else 0) + (96 if gmap_ent else 0)
         self.gmap_head = nn.Sequential(
-            nn.Linear(hidden_dim + 128, 256),
+            nn.Linear(head_in, 256),
             nn.ReLU(),
             nn.Linear(256, num_actions),
         )
@@ -496,7 +506,7 @@ class DoomPolicy(nn.Module):
         cy = (half + y / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
         self_flat = (cy * n + cx).unsqueeze(1)
         dst = gmap[:, 0].reshape(batch, -1)
-        dst.scatter_(1, self_flat, 1.0, reduce="add")
+        dst.scatter_add_(1, self_flat, torch.ones_like(self_flat, dtype=dst.dtype))
         dst.clamp_(0.0, 1.0)
 
         rays = obs["rays"]
@@ -517,10 +527,17 @@ class DoomPolicy(nn.Module):
         flat = ecy * n + ecx
         # one channel per semantic class so a locked door is not confused with a
         # normal door (rays classes: 1 wall, 2 door, 3 locked door, 4 enemy, 5 item)
+        if self.gmap_thick:
+            # A single endpoint cell is invisible after 16:1 pooling, and doors are
+            # hit by few rays, so thicken obstacle hits to a plus shape.
+            offs = torch.tensor([0, 1, -1, n, -n], device=dev, dtype=flat.dtype)
+            flat = (flat.unsqueeze(-1) + offs).clamp(0, n * n - 1).reshape(batch, -1)
         for ch, cls in ((1, 1), (2, 2), (3, 3), (4, 4), (5, 5)):
             mask = ((hit == cls) & inb).to(gmap.dtype)
+            if self.gmap_thick:
+                mask = mask.unsqueeze(-1).expand(-1, -1, 5).reshape(batch, -1)
             dst = gmap[:, ch].reshape(batch, -1)
-            dst.scatter_(1, flat, mask, reduce="add")
+            dst.scatter_add_(1, flat, mask)
             dst.clamp_(0.0, 1.0)
         return gmap, torch.stack([x, y, heading], dim=-1)
 
@@ -595,7 +612,13 @@ class DoomPolicy(nn.Module):
         if self.use_gmap:
             next_gmap, next_pose = self._update_gmap(hidden, obs, prev_buttons)
             gfeat = self.gmap_encoder(next_gmap)
-            logits = self.gmap_head(torch.cat([h, gfeat], dim=-1))
+            feats = [h]
+            if self.gmap_skip:
+                feats += [ray_feat, vit_feat]
+            if self.gmap_ent:
+                feats.append(ent_feat)
+            feats.append(gfeat)
+            logits = self.gmap_head(torch.cat(feats, dim=-1))
         elif self.use_rgb and "rgb" in obs:
             rgb_feat = self.rgb_encoder(obs["rgb"])
             logits = self.rgb_head(torch.cat([h, rgb_feat], dim=-1))
@@ -666,6 +689,9 @@ def load_policy(
         num_actions=int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
         gmap_channels=int(cfg.get("gmap_channels", GMAP_CHANNELS)),
         gmap_pool=int(cfg.get("gmap_pool", GMAP_POOL)),
+        gmap_skip=bool(cfg.get("gmap_skip", False)),
+        gmap_ent=bool(cfg.get("gmap_ent", False)),
+        gmap_thick=bool(cfg.get("gmap_thick", False)),
     ).to(device)
     if isinstance(blob, dict):
         policy.use_mlp_head = bool(blob.get("use_mlp_head", False))
