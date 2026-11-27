@@ -474,3 +474,22 @@ separate two globally different places that look locally identical.
 Cumulative held-out exit evidence for tiers 2-4: 0 exits in every variant
 (RGB3, gmap2cep, gmap3, gmap6, gmap7). Only Tier 1 has ever exited.
 Submission stays RGB3 (sha B8CD...6D06) with validate PASS.
+## Tick-budget / temperature sweep (final)
+4200 ticks (1050 decisions), 4 maps/tier:
+| variant | tier | exit | cells | kills |
+| rgb3 T=1.0 | exploration | 0% | 76 | 2.8 |
+| rgb3 T=1.3 | exploration | 0% | 84 | 2.8 |
+| rgb3 T=1.3 | progression | 0% | 75 | 3.2 |
+| gmap7 T=1.3 | exploration | 0% | 58 | 1.5 |
+More time and a flatter temperature raise coverage a lot (68 -> 84 exploration,
+45 -> 75 progression) but still produce no exit.
+
+Combat control at 2100 ticks:
+| temperature | exit | cells | kills |
+| 0.7 | 25% | 44 | 4.2 |
+| 1.0 | 0% | 36 | 4.2 |
+| 1.3 | 0% | 47 | 4.2 |
+The Tier-1 exit exists only at temperature 0.7, so the agent default is NOT
+changed. Exits dominate the scoring, so sacrificing the only exit for more
+exploration cells would lower the tier-weighted score.
+FINAL: submission stays RGB3, temperature 0.7, sha B8CD...6D06, validate PASS.
