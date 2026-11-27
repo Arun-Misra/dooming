@@ -375,3 +375,9 @@ session, and complete the phase report before opening the phase PR to `dev`.
   improves cells but not unseen exits.
 - Submission remains RGB3-combat, validate PASS, pushed. The all-tier exit
   objective still requires a better global representation.
+- Persistent-map per-tier check: gmap combat 25% exits/44 cells, gmap
+  exploration 0/47. The self-built global map did not produce tier 2-4 exits.
+- Scenario recordings (current RGB3 submission) for combat/exploration are
+  being generated as GIF/MP4/contact sheets for visual inspection.
+- Submission remains RGB3-combat (tier 1: 25% exits, 44 cells, 4.2 kills,
+  0 damage), validate PASS, pushed b202f3c.
