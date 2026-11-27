@@ -391,3 +391,21 @@ session, and complete the phase report before opening the phase PR to `dev`.
   not removable by temperature alone.
 - Exact video checkpoint preserved: training/video_models/rgb3_combat_scenario.pt,
   SHA256 B8CD...6D06, identical to submission/weights/policy.pt; pushed.
+## Persistent-map v2: root causes found (2026-11-27)
+- Heading odometry in the online map was integrated at 0.10 rad/decision while the
+  actuator turns 14.0625 deg = 0.2454 rad/decision, so every turn corrupted the
+  map geometry (2.45x under-rotation).
+- Door (class 2) and locked-door (class 3) ray hits were written to the same map
+  channel, so the map could not represent "locked door here, need key".
+- The map encoder ended with AdaptiveAvgPool2d(1): a global average throws away
+  *where* a door/key is. Replaced with a 6x6 spatial layout.
+- Expert action marginals show the training signal, not the task, caused dithering:
+  exploration expert = 66.3% forward, 24.5% turn, 8.9% attack, 0% noop/backward;
+  combat expert = 39% forward, 40% turn, 20% attack. Inverse-frequency class
+  weighting upweights the rare ATTACK/TURN classes, teaching the student to stop.
+- Training now supports --class-weight none (match expert marginal) and
+  --smooth/--smooth-epochs (KL between consecutive action distributions, a direct
+  penalty on hesitation), plus --dither-scale for NOOP/BACKWARD.
+- gmap2 data recollected for all four tiers with the fixed geometry; teacher exits
+  on these maps: combat 22/25 (shard0), exploration 14/25 (shard3),
+  progression 9/25 (shard3), gauntlet 1-2/25.
