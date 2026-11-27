@@ -498,3 +498,16 @@ FINAL: submission stays RGB3, temperature 0.7, sha B8CD...6D06, validate PASS.
 init 9.7s/60s, first act 12 ms, p50 7.3 ms, p99 12.6 ms, 193 MB VRAM, repo 8.8 MB.
 The two_rooms episode ran the full 525-step cap this time (the 91-step exit seen
 in the earlier run is seed-dependent), which is expected for a stochastic policy.
+## Larger held-out sample (8 maps/tier) - still no exit
+RGB3 T=0.7, 2100 ticks, 8 held-out maps per tier:
+| tier | exit | cells | kills | damage |
+| exploration | 0/8 | 63 | 2.4 | 15 |
+| progression | 0/8 | 39 | 2.2 | 30 |
+Gauntlet's 8-map run aborted on a CUDA allocation error at 08:03 with ~10 minutes
+left; its 4-map result was already 0%.
+This rules out the possibility that 0/4 was a small-sample artefact: the policy
+genuinely does not exit these tiers. Combined with the teacher ceiling (2/4
+exploration, 2/4 progression, 0/4 gauntlet), the remaining gap is test-time
+global planning, which needs an RL/frontier-subgoal run measured in hours, not
+the minutes left in this window.
+FINAL SUBMISSION: RGB3, temp 0.7, sha B8CD...6D06, validate PASS.
