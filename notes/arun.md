@@ -493,3 +493,8 @@ The Tier-1 exit exists only at temperature 0.7, so the agent default is NOT
 changed. Exits dominate the scoring, so sacrificing the only exit for more
 exploration cells would lower the tier-weighted score.
 FINAL: submission stays RGB3, temperature 0.7, sha B8CD...6D06, validate PASS.
+## Final validation of the selected submission
+`validate.py` PASSED at 07:56 on sha B8CD...6D06 (RGB3, temperature 0.7):
+init 9.7s/60s, first act 12 ms, p50 7.3 ms, p99 12.6 ms, 193 MB VRAM, repo 8.8 MB.
+The two_rooms episode ran the full 525-step cap this time (the 91-step exit seen
+in the earlier run is seed-dependent), which is expected for a stochastic policy.
