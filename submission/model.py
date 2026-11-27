@@ -99,6 +99,8 @@ class RecurrentState(NamedTuple):
 
     gru: torch.Tensor
     spatial: torch.Tensor
+    gmap: torch.Tensor | None = None
+    pose: torch.Tensor | None = None
 
 
 def _to_tensor(arr: Any, dtype: torch.dtype, device: torch.device | str | None) -> torch.Tensor:
@@ -415,6 +417,65 @@ class DoomPolicy(nn.Module):
             nn.Linear(256, num_actions),
         )
         self.use_rgb = False
+        self.gmap_encoder = nn.Sequential(
+            nn.Conv2d(5, 16, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(16, 32, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(32, 32, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(32, 64),
+            nn.ReLU(),
+        )
+        self.gmap_head = nn.Sequential(
+            nn.Linear(hidden_dim + 64, 256),
+            nn.ReLU(),
+            nn.Linear(256, num_actions),
+        )
+        self.use_gmap = False
+
+    def _update_gmap(
+        self,
+        hidden: RecurrentState,
+        obs: dict[str, torch.Tensor],
+        prev_buttons: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        vit = obs["vitals"]
+        batch = vit.shape[0]
+        dev = vit.device
+        gmap = hidden.gmap
+        pose = hidden.pose
+        if gmap is None:
+            gmap = torch.zeros(batch, 5, 64, 64, device=dev)
+        if pose is None:
+            pose = torch.zeros(batch, 3, device=dev)
+        gmap = gmap.clone()
+        prev = torch.zeros(batch, 9, device=dev) if prev_buttons is None else prev_buttons
+        vf = vit[:, 14] * 20.0
+        vr = vit[:, 15] * 20.0
+        heading = pose[:, 2] + (prev[:, 4] - prev[:, 5]) * 0.10
+        x = pose[:, 0] + (vf * torch.cos(heading) - vr * torch.sin(heading)) * 4.0
+        y = pose[:, 1] + (vf * torch.sin(heading) + vr * torch.cos(heading)) * 4.0
+        cx = (32.0 + x / 96.0).round().long().clamp(0, 63)
+        cy = (32.0 + y / 96.0).round().long().clamp(0, 63)
+        gmap[:, 0].reshape(batch, -1).scatter_(1, (cy * 64 + cx).unsqueeze(1), 1.0)
+        rays = obs["rays"]
+        dist = rays[:, 0, :]
+        hit = rays[:, 1:, :].argmax(dim=1)
+        idx = torch.arange(64, device=dev, dtype=torch.float32)
+        ang = idx * (2.0 * math.pi / 64.0)
+        ang = ang.unsqueeze(0) + heading.unsqueeze(1)
+        ex = x.unsqueeze(1) + torch.cos(ang) * dist * 1024.0
+        ey = y.unsqueeze(1) + torch.sin(ang) * dist * 1024.0
+        ecx = (32.0 + ex / 96.0).round().long().clamp(0, 63)
+        ecy = (32.0 + ey / 96.0).round().long().clamp(0, 63)
+        flat = ecy * 64 + ecx
+        for ch, cls in ((1, 1), (2, 2), (2, 3), (3, 4), (4, 5)):
+            mask = (hit == cls).to(gmap.dtype)
+            gmap[:, ch].reshape(batch, -1).scatter_(1, flat, mask)
+        return gmap, torch.stack([x, y, heading], dim=-1)
 
     def init_hidden(self, batch_size: int = 1, device: torch.device | str | None = None) -> RecurrentState:
         return RecurrentState(
@@ -465,9 +526,10 @@ class DoomPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, RecurrentState]:
         b = obs["vitals"].shape[0]
         if hidden is None:
-            h_gru, h_spatial = self.init_hidden(b, device=obs["vitals"].device)
+            init = self.init_hidden(b, device=obs["vitals"].device)
+            h_gru, h_spatial = init.gru, init.spatial
         else:
-            h_gru, h_spatial = hidden
+            h_gru, h_spatial = hidden.gru, hidden.spatial
 
         h_spatial = self._warp_spatial(h_spatial, prev_buttons, obs["vitals"])
         ray_feat = self.ray_encoder(obs["rays"])
@@ -481,12 +543,20 @@ class DoomPolicy(nn.Module):
         z_fused = self.fusion(torch.cat(parts, dim=-1))
         gru_out, next_gru = self.gru(z_fused.unsqueeze(0), h_gru)
         h = gru_out.squeeze(0)
-        if self.use_rgb and "rgb" in obs:
+        next_gmap = getattr(hidden, "gmap", None) if hidden is not None else None
+        next_pose = getattr(hidden, "pose", None) if hidden is not None else None
+        if self.use_gmap:
+            next_gmap, next_pose = self._update_gmap(hidden, obs, prev_buttons)
+            gfeat = self.gmap_encoder(next_gmap)
+            logits = self.gmap_head(torch.cat([h, gfeat], dim=-1))
+        elif self.use_rgb and "rgb" in obs:
             rgb_feat = self.rgb_encoder(obs["rgb"])
             logits = self.rgb_head(torch.cat([h, rgb_feat], dim=-1))
         else:
             logits = self.mlp_head(h) if self.use_mlp_head else self.policy_head(h)
-        return logits, self.value_head(h).squeeze(-1), RecurrentState(next_gru, next_spatial)
+        return logits, self.value_head(h).squeeze(-1), RecurrentState(
+            next_gru, next_spatial, next_gmap, next_pose
+        )
 
     @torch.no_grad()
     def act_obs(
@@ -551,6 +621,7 @@ def load_policy(
     if isinstance(blob, dict):
         policy.use_mlp_head = bool(blob.get("use_mlp_head", False))
         policy.use_rgb = bool(blob.get("use_rgb", False))
+        policy.use_gmap = bool(blob.get("use_gmap", False))
     current = policy.state_dict()
     missing: list[str] = []
     for key, value in state_dict.items():

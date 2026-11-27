@@ -367,3 +367,11 @@ session, and complete the phase report before opening the phase PR to `dev`.
   local exploration but not exit behavior.
 - Still blocked: teacher exits 2/4 held-out exploration, student 0; local RGB
   cues are not a global map. Tier 2-4 exits remain 0.
+## Final RGB/gmap per-tier results (2026-11-27)
+- RGB3 per-tier heads: combat 25% exits/44 cells, exploration 0/68,
+  progression 0/45, gauntlet 0/66. Gmap combat 25%/44. No tier 2-4 exits.
+- The persistent occupancy map (built from rays + action/velocity odometry, no
+  privileged map at inference) did not change the combat result; local RGB/gmap
+  improves cells but not unseen exits.
+- Submission remains RGB3-combat, validate PASS, pushed. The all-tier exit
+  objective still requires a better global representation.

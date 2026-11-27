@@ -437,6 +437,150 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     return summary
 
 
+def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
+                 max_maps: int = 0, start_index: int = 0, device: str = "cuda") -> dict:
+    """Collect (gru feature, persistent global map image, expert action)."""
+    import importlib.util
+    import sys
+
+    from doom_env import make_env
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("submission_model", root / "submission" / "model.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("submission/model.py missing")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dev = torch.device(device)
+    ckpt = torch.load(base, map_location="cpu", weights_only=False)
+    norm = ckpt.get("obs_norm_stats", mod.OBS_NORM_STATS)
+    policy = mod.DoomPolicy()
+    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    policy.to(dev).eval()
+    policy.use_gmap = True
+    captured: dict[str, torch.Tensor] = {}
+    handle = policy.gmap_head.register_forward_hook(
+        lambda _m, inputs, _o: captured.__setitem__("h", inputs[0][:, :256].detach())
+    )
+    maps = sorted(Path(map_dir).glob("*.wad"))
+    if start_index > 0:
+        maps = maps[start_index:]
+    if max_maps > 0:
+        maps = maps[:max_maps]
+    X: list[np.ndarray] = []
+    G: list[np.ndarray] = []
+    y: list[int] = []
+    exits = 0
+    try:
+        for i, path in enumerate(maps):
+            layout = _load_layout(str(path))
+            env = make_env(str(path), "MAP01", episode_ticks=ticks, render_buffers=False)
+            obs, _ = env.reset(seed=0)
+            hidden = policy.init_hidden(1, device=dev)
+            prev = np.zeros(9, dtype=np.float32)
+            try:
+                while True:
+                    priv = env.privileged_state()
+                    action = expert_action(layout, priv, obs)
+                    enc = mod.encode_obs(obs, device=dev, norm_stats=norm)
+                    prev_t = torch.as_tensor(prev, dtype=torch.float32, device=dev).unsqueeze(0)
+                    with torch.no_grad():
+                        _, _, hidden = policy(enc, hidden, prev_buttons=prev_t)
+                    if hidden.gmap is not None:
+                        G.append(hidden.gmap.squeeze(0).byte().cpu().numpy())
+                        X.append(captured["h"].squeeze(0).float().cpu().numpy())
+                        y.append(action)
+                    buttons = macro_to_buttons(action)
+                    prev = buttons.astype(np.float32)
+                    obs, _, term, trunc, _ = env.step(buttons)
+                    if term or trunc:
+                        break
+                final = env.privileged_state()
+                if final.get("exit_reached"):
+                    exits += 1
+            finally:
+                env.close()
+            if (i + 1) % 10 == 0 or i == 0:
+                print(f"gmap {i+1}/{len(maps)} {path.name} exits={exits} samples={len(y)}", flush=True)
+    finally:
+        handle.remove()
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, X=np.asarray(X, np.float32), G=np.asarray(G, np.uint8), y=np.asarray(y, np.int64))
+    summary = {"maps": len(maps), "exits": exits, "samples": int(len(y)), "out": str(out)}
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
+               lr: float = 5e-4, device: str = "cuda") -> dict:
+    """Train the persistent-map encoder/head on [gru feature, global map]."""
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root))
+    spec = importlib.util.spec_from_file_location("submission_model", root / "submission" / "model.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("submission/model.py missing")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dev = torch.device(device)
+    ckpt = torch.load(base, map_location="cpu", weights_only=False)
+    policy = mod.DoomPolicy()
+    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    policy.to(dev)
+    policy.use_gmap = True
+    for param in policy.parameters():
+        param.requires_grad_(False)
+    for param in policy.gmap_encoder.parameters():
+        param.requires_grad_(True)
+    for param in policy.gmap_head.parameters():
+        param.requires_grad_(True)
+    data = np.load(data_path)
+    X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
+    G = torch.as_tensor(data["G"], dtype=torch.uint8, device=dev)
+    y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
+    opt = torch.optim.Adam(
+        list(policy.gmap_encoder.parameters()) + list(policy.gmap_head.parameters()), lr=lr
+    )
+    counts = torch.bincount(y, minlength=len(MACRO_ACTION_NAMES)).float().clamp(min=1.0)
+    weights = (counts.sum() / counts).clamp(max=8.0)
+    last = 0.0
+    for epoch in range(1, epochs + 1):
+        perm = torch.randperm(X.shape[0], device=dev)
+        total = 0.0
+        for start in range(0, X.shape[0], 256):
+            idx = perm[start:start + 256]
+            g = G[idx].float()
+            feat = policy.gmap_encoder(g)
+            logits = policy.gmap_head(torch.cat([X[idx], feat], dim=-1))
+            loss = F.cross_entropy(logits, y[idx], weight=weights)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            total += float(loss.item()) * len(idx)
+        last = total / max(1, X.shape[0])
+        if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+            print(f"gmap epoch {epoch}/{epochs} ce={last:.4f}", flush=True)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": policy.state_dict(),
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "obs_norm_stats": ckpt.get("obs_norm_stats", OBS_NORM_STATS),
+        "trained": True,
+        "use_gmap": True,
+        "use_mlp_head": False,
+        "use_rgb": False,
+    }
+    torch.save(payload, out / "policy.pt")
+    summary = {"samples": int(X.shape[0]), "epochs": epochs, "ce": last, "out": str(out / "policy.pt")}
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
 def dagger_collect(map_dir: str, out_path: str, weights: str, *, max_maps: int = 0,
                    start_index: int = 0, temperature: float = 0.7,
                    device: str = "cuda") -> dict:
@@ -593,6 +737,8 @@ def main() -> int:
     parser.add_argument("--mlp", action="store_true", help="train a nonlinear policy head")
     parser.add_argument("--rgb", action="store_true", help="store 60x80 RGB frames with BC samples")
     parser.add_argument("--train-rgb", action="store_true", help="train RGB adapter/head from --data")
+    parser.add_argument("--collect-gmap", action="store_true", help="collect global-map BC samples")
+    parser.add_argument("--train-gmap", action="store_true", help="train global-map encoder/head")
     parser.add_argument("--online", action="store_true", help="full-model online behaviour cloning")
     parser.add_argument("--dagger", action="store_true", help="collect student rollouts with expert labels")
     parser.add_argument("--device", default="cuda")
@@ -630,6 +776,17 @@ def main() -> int:
     if args.train_rgb:
         train_rgb(args.data, args.out, args.base, epochs=args.epochs,
                   lr=args.lr, device=args.device)
+        return 0
+    if args.collect_gmap:
+        if not args.maps:
+            parser.error("--maps is required with --collect-gmap")
+        collect_gmap(args.maps, args.data, args.base, ticks=args.ticks,
+                     max_maps=args.max_maps, start_index=args.start_index,
+                     device=args.device)
+        return 0
+    if args.train_gmap:
+        train_gmap(args.data, args.out, args.base, epochs=args.epochs,
+                   lr=args.lr, device=args.device)
         return 0
     parser.error("pass --test, --collect, or --train")
 
