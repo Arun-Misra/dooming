@@ -455,3 +455,22 @@ and the overfit gmap3 run, the conclusion is consistent: distilling the BFS
 expert into a policy that sees only local observations plus a self-built map
 does not transfer to unseen maps, regardless of map channels, skip features,
 class weighting, smoothness, or training length.
+## DAgger with the corrected map (gmap7) - negative
+Student rollouts labelled by the BFS expert (15 maps/tier, so the data covers the
+states the student actually reaches), mixed with the 28k BC set (65,958 samples),
+8 epochs warm-started from gmap6, CE 0.394, smoothness KL 0.192.
+
+Held-out (4 maps/tier, 2100 ticks, temp 0.7):
+| tier | exit | cells | kills | damage |
+| combat | 0% | 30 | 4.0 | 36 |
+| exploration | 0% | 28 | 0.2 | 0 |
+| progression | 0% | 31 | 3.0 | 52 |
+| gauntlet | 0% | 34 | 1.5 | 26 |
+Worse than BC alone on exploration (28 cells vs 56) and combat (0% vs 25% for
+RGB3). DAgger on the student's own states does not recover global planning
+either; the expert's correction is available but the features still cannot
+separate two globally different places that look locally identical.
+
+Cumulative held-out exit evidence for tiers 2-4: 0 exits in every variant
+(RGB3, gmap2cep, gmap3, gmap6, gmap7). Only Tier 1 has ever exited.
+Submission stays RGB3 (sha B8CD...6D06) with validate PASS.

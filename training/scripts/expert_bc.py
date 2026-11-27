@@ -290,7 +290,7 @@ def collect(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                     ep_y.append(action)
                     if use_rgb:
                         ep_R.append(np.asarray(obs["rgb"])[::2, ::2].copy())
-                    buttons = macro_to_buttons(action)
+                    buttons = macro_to_buttons(step_action)
                     prev = buttons.astype(np.float32)
                     obs, _, term, trunc, _ = env.step(buttons)
                     if term or trunc:
@@ -456,7 +456,8 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
 
 def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                  max_maps: int = 0, start_index: int = 0, device: str = "cuda",
-                 gmap_ent: bool = False, gmap_thick: bool = False) -> dict:
+                 gmap_ent: bool = False, gmap_thick: bool = False,
+                 student: bool = False) -> dict:
     """Collect (gru feature, persistent global map image, expert action)."""
     import importlib.util
     import sys
@@ -473,7 +474,9 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
     dev = torch.device(device)
     ckpt = torch.load(base, map_location="cpu", weights_only=False)
     norm = ckpt.get("obs_norm_stats", mod.OBS_NORM_STATS)
-    policy = mod.DoomPolicy()
+    # build the head at the recorded width first, so a trained student checkpoint
+    # (including its head) actually loads instead of being re-initialised
+    policy = mod.DoomPolicy(gmap_skip=True, gmap_ent=gmap_ent)
     _load_matching(policy, ckpt["model_state_dict"])
     policy.to(dev).eval()
     policy.use_gmap = True
@@ -523,7 +526,13 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                     enc = mod.encode_obs(obs, device=dev, norm_stats=norm)
                     prev_t = torch.as_tensor(prev, dtype=torch.float32, device=dev).unsqueeze(0)
                     with torch.no_grad():
-                        _, _, hidden = policy(enc, hidden, prev_buttons=prev_t)
+                        logits, _, hidden = policy(enc, hidden, prev_buttons=prev_t)
+                    step_action = action
+                    if student:
+                        # DAgger: act with the student, label with the expert. The
+                        # student's own mistakes put the map/features in the states
+                        # where the expert's correction is actually needed.
+                        step_action = int(torch.distributions.Categorical(logits=logits).sample().item())
                     if hidden.gmap is not None:
                         G.append(hidden.gmap.squeeze(0).byte().cpu().numpy())
                         blocks = [
@@ -535,7 +544,7 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
                             blocks.append(captured["e"].squeeze(0).float().cpu().numpy())
                         X.append(np.concatenate(blocks))
                         y.append(action)
-                    buttons = macro_to_buttons(action)
+                    buttons = macro_to_buttons(step_action)
                     prev = buttons.astype(np.float32)
                     obs, _, term, trunc, _ = env.step(buttons)
                     if term or trunc:
@@ -802,7 +811,7 @@ def online_bc(map_dir: str, out_dir: str, base: str, *, max_maps: int = 0,
                     ep_loss += float(loss.item())
                     total_steps += 1
                     hidden = RecurrentState(hidden.gru.detach(), hidden.spatial.detach())
-                    buttons = macro_to_buttons(action)
+                    buttons = macro_to_buttons(step_action)
                     prev = buttons.astype(np.float32)
                     obs, _, term, trunc, _ = env.step(buttons)
                     if term or trunc:
@@ -861,6 +870,7 @@ def main() -> int:
     parser.add_argument("--collect-gmap", action="store_true", help="collect global-map BC samples")
     parser.add_argument("--gmap-ent", action="store_true", help="include entity/key features in map BC samples")
     parser.add_argument("--gmap-thick", action="store_true", help="thicken obstacle marks in the global map")
+    parser.add_argument("--student-actions", action="store_true", help="DAgger: rollout with the student, label with the expert")
     parser.add_argument("--train-gmap", action="store_true", help="train global-map encoder/head")
     parser.add_argument("--online", action="store_true", help="full-model online behaviour cloning")
     parser.add_argument("--dagger", action="store_true", help="collect student rollouts with expert labels")
@@ -915,7 +925,7 @@ def main() -> int:
         collect_gmap(args.maps, args.data, args.base, ticks=args.ticks,
                      max_maps=args.max_maps, start_index=args.start_index,
                      device=args.device, gmap_ent=args.gmap_ent,
-                     gmap_thick=args.gmap_thick)
+                     gmap_thick=args.gmap_thick, student=args.student_actions)
         return 0
     if args.train_gmap:
         train_gmap(args.data, args.out, args.base, epochs=args.epochs,
