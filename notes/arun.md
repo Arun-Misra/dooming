@@ -409,3 +409,31 @@ session, and complete the phase report before opening the phase PR to `dev`.
 - gmap2 data recollected for all four tiers with the fixed geometry; teacher exits
   on these maps: combat 22/25 (shard0), exploration 14/25 (shard3),
   progression 9/25 (shard3), gauntlet 1-2/25.
+## Bug audit and fixes (2026-11-27, late)
+Review found real defects; all are fixed and committed (26e5a4a):
+1. `_update_gmap` used the wrong inverse of `sensors.ego_rotate`. That function
+   returns fwd = vx*cos + vy*sin, right = vx*sin - vy*cos, so the inverse is
+   vx = fwd*cos + right*sin, vy = fwd*sin - right*cos. The code subtracted
+   right*sin and added right*cos, integrating strafe in the opposite direction.
+2. `main()` never forwarded `--gmap-ent` / `--gmap-thick` to `collect_gmap`, so the
+   gmap4 collection silently ran thin/no-entity. Fixed; gmap4 results are void.
+3. A global string replace had inserted a gmap_head rebuild into `train_rgb` and
+   referenced an undefined `mod` in train_bc/train_rgb/online_bc (NameError on
+   save). Removed; literals restored.
+4. Opened doors and picked-up keys stayed on the persistent map forever. Rays now
+   clear door/locked marks along the free path, and the agent's own cell clears
+   the item channel.
+5. 13 helper .ps1 scripts hardcoded an absolute workspace path; they now resolve
+   from `$PSScriptRoot`.
+Also: the recorder's map panel only marked single 96-unit cells, which is
+invisible at video scale; marks are now dilated for display.
+
+## Held-out evidence so far (all 4 maps per tier, 2100 ticks, temp 0.7)
+| Variant | combat | exploration | progression | gauntlet |
+| RGB3 (current submission) | 25% exit, 44 cells | 0%, 68 | 0%, 45 | 0%, 66 |
+| gmap2cep (12 ep, h+map) | 25% exit, 35 | 0%, 66 | 0%, 40 | - |
+| gmap3 (120 ep, h+rays+vitals) | 0%, 35 | 0%, 39 | 0%, 34 | - |
+Training CE: gmap2cep 0.365, gmap3 0.0192. Lower CE is worse held-out:
+120 epochs memorise the teacher's trajectories and collapse on unseen maps
+(the recorder shows 17-20 map cells visited in 525 decisions, and combat dies
+at step 79). The usable regime is short training (CE ~0.3), not the last epoch.
