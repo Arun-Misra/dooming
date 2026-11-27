@@ -32,6 +32,19 @@ _DIRS = ((0, 1, 0.0), (-1, 0, 90.0), (0, -1, 180.0), (1, 0, 270.0))  # dc, dr, a
 _NAME_TO_IDX = {name: i for i, name in enumerate(MACRO_ACTION_NAMES)}
 
 
+def _load_matching(module, state: dict) -> list[str]:
+    """Load only tensors whose shape matches the current architecture.
+
+    `strict=False` still raises on a size mismatch, and the global-map encoder
+    changed shape, so filter explicitly. Base checkpoints never trained those
+    weights anyway.
+    """
+    target = module.state_dict()
+    keep = {k: v for k, v in state.items() if k in target and tuple(target[k].shape) == tuple(v.shape)}
+    module.load_state_dict(keep, strict=False)
+    return sorted(set(target) - set(keep))
+
+
 def _load_layout(wad_path: str):
     from training.mapgen import generate_layout
 
@@ -360,7 +373,8 @@ def train_bc(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
     out.mkdir(parents=True, exist_ok=True)
     payload = {
         "model_state_dict": model.state_dict(),
-        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_mlp_head": bool(use_mlp),
@@ -387,7 +401,7 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     dev = torch.device(device)
     ckpt = torch.load(base, map_location="cpu", weights_only=False)
     policy = mod.DoomPolicy()
-    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    _load_matching(policy, ckpt["model_state_dict"])
     policy.to(dev)
     for param in policy.parameters():
         param.requires_grad_(False)
@@ -425,7 +439,8 @@ def train_rgb(data_path: str, out_dir: str, base: str, *, epochs: int = 30,
     out.mkdir(parents=True, exist_ok=True)
     payload = {
         "model_state_dict": policy.state_dict(),
-        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_rgb": True,
@@ -456,7 +471,7 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
     ckpt = torch.load(base, map_location="cpu", weights_only=False)
     norm = ckpt.get("obs_norm_stats", mod.OBS_NORM_STATS)
     policy = mod.DoomPolicy()
-    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    _load_matching(policy, ckpt["model_state_dict"])
     policy.to(dev).eval()
     policy.use_gmap = True
     captured: dict[str, torch.Tensor] = {}
@@ -514,7 +529,9 @@ def collect_gmap(map_dir: str, out_path: str, base: str, *, ticks: int = 2100,
 
 
 def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
-               lr: float = 5e-4, device: str = "cuda") -> dict:
+               lr: float = 5e-4, device: str = "cuda",
+               class_weight: str = "balanced", dither_scale: float = 1.0,
+               smooth: float = 0.0, smooth_epochs: int = 0) -> dict:
     """Train the persistent-map encoder/head on [gru feature, global map]."""
     import importlib.util
     import sys
@@ -529,7 +546,7 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
     dev = torch.device(device)
     ckpt = torch.load(base, map_location="cpu", weights_only=False)
     policy = mod.DoomPolicy()
-    policy.load_state_dict(ckpt["model_state_dict"], strict=False)
+    _load_matching(policy, ckpt["model_state_dict"])
     policy.to(dev)
     policy.use_gmap = True
     for param in policy.parameters():
@@ -540,35 +557,83 @@ def train_gmap(data_path: str, out_dir: str, base: str, *, epochs: int = 20,
         param.requires_grad_(True)
     data = np.load(data_path)
     X = torch.as_tensor(data["X"], dtype=torch.float32, device=dev)
-    G = torch.as_tensor(data["G"], dtype=torch.uint8, device=dev)
+    G_np = np.ascontiguousarray(data["G"], dtype=np.uint8)
     y = torch.as_tensor(data["y"], dtype=torch.long, device=dev)
     opt = torch.optim.Adam(
         list(policy.gmap_encoder.parameters()) + list(policy.gmap_head.parameters()), lr=lr
     )
-    counts = torch.bincount(y, minlength=len(MACRO_ACTION_NAMES)).float().clamp(min=1.0)
-    weights = (counts.sum() / counts).clamp(max=8.0)
+    # Inverse-frequency weighting over-samples rarely taken actions. The expert
+    # never stops on exploration maps, so up-weighting ATTACK/TURN there makes the
+    # student dither in place; "none" keeps the student's action marginal equal to
+    # the expert's.
+    if class_weight == "none":
+        weights = None
+    else:
+        counts = torch.bincount(y, minlength=len(MACRO_ACTION_NAMES)).float().clamp(min=1.0)
+        weights = (counts.sum() / counts).clamp(max=8.0)
+        if dither_scale != 1.0:
+            for i, name in enumerate(MACRO_ACTION_NAMES):
+                if name in ("NOOP", "BACKWARD", "BACKWARD_ATTACK"):
+                    weights[i] *= dither_scale
     last = 0.0
+    rng = np.random.default_rng(0)
     for epoch in range(1, epochs + 1):
-        perm = torch.randperm(X.shape[0], device=dev)
+        perm = rng.permutation(X.shape[0])
         total = 0.0
         for start in range(0, X.shape[0], 256):
-            idx = perm[start:start + 256]
-            g = G[idx].float()
+            sel = torch.as_tensor(perm[start:start + 256], dtype=torch.long, device=dev)
+            # Maps stay on host memory: 6 x 96 x 96 per sample is too large for VRAM.
+            g = torch.as_tensor(G_np[perm[start:start + 256]], dtype=torch.float32, device=dev)
             feat = policy.gmap_encoder(g)
-            logits = policy.gmap_head(torch.cat([X[idx], feat], dim=-1))
-            loss = F.cross_entropy(logits, y[idx], weight=weights)
+            logits = policy.gmap_head(torch.cat([X[sel], feat], dim=-1))
+            loss = F.cross_entropy(logits, y[sel], weight=weights)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            total += float(loss.item()) * len(idx)
+            total += float(loss.item()) * len(sel)
         last = total / max(1, X.shape[0])
         if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
             print(f"gmap epoch {epoch}/{epochs} ce={last:.4f}", flush=True)
+
+    # Hesitation is a temporal artefact: per-step cloning has no idea that the
+    # previous decision exists, so an uncertain policy flip-flops between moving
+    # and turning. Fine-tune on contiguous windows with a KL penalty between
+    # consecutive action distributions. Samples are stored in episode order, so a
+    # window is a real trajectory fragment; only the model decides what to do.
+    if smooth > 0.0 and smooth_epochs > 0:
+        W, B = 24, 16
+        n = X.shape[0]
+        if n > W + B:
+            steps = max(1, n // (B * W))
+            for epoch in range(1, smooth_epochs + 1):
+                tot_ce = tot_kl = 0.0
+                for _ in range(steps):
+                    starts = rng.integers(0, n - W - 1, size=B)
+                    idx2d = starts[:, None] + np.arange(W)[None, :]
+                    g = torch.as_tensor(G_np[idx2d], dtype=torch.float32, device=dev)
+                    feat = policy.gmap_encoder(g.reshape(B * W, *g.shape[2:])).reshape(B, W, -1)
+                    sel = torch.as_tensor(idx2d.reshape(-1), dtype=torch.long, device=dev)
+                    logits = policy.gmap_head(
+                        torch.cat([X[sel].reshape(B, W, -1), feat], dim=-1)
+                    )
+                    tgt = torch.as_tensor(idx2d, dtype=torch.long, device=dev).reshape(-1)
+                    ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y[tgt], weight=weights)
+                    logp = F.log_softmax(logits, dim=-1)
+                    kl = (logp[:, 1:].exp() * (logp[:, 1:] - logp[:, :-1])).sum(-1).mean()
+                    loss = ce + smooth * kl
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    opt.step()
+                    tot_ce += float(ce.item())
+                    tot_kl += float(kl.item())
+                print(f"smooth epoch {epoch}/{smooth_epochs} ce={tot_ce/steps:.4f} "
+                      f"kl={tot_kl/steps:.4f}", flush=True)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     payload = {
         "model_state_dict": policy.state_dict(),
-        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
         "obs_norm_stats": ckpt.get("obs_norm_stats", OBS_NORM_STATS),
         "trained": True,
         "use_gmap": True,
@@ -708,7 +773,8 @@ def online_bc(map_dir: str, out_dir: str, base: str, *, max_maps: int = 0,
     out.mkdir(parents=True, exist_ok=True)
     payload = {
         "model_state_dict": model.state_dict(),
-        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES)},
+        "model_config": {"use_depth": False, "hidden_dim": 256, "num_actions": len(MACRO_ACTION_NAMES),
+                          "gmap_channels": mod.GMAP_CHANNELS, "gmap_pool": mod.GMAP_POOL},
         "obs_norm_stats": OBS_NORM_STATS,
         "trained": True,
         "use_mlp_head": False,
@@ -741,6 +807,13 @@ def main() -> int:
     parser.add_argument("--train-gmap", action="store_true", help="train global-map encoder/head")
     parser.add_argument("--online", action="store_true", help="full-model online behaviour cloning")
     parser.add_argument("--dagger", action="store_true", help="collect student rollouts with expert labels")
+    parser.add_argument("--class-weight", default="balanced", choices=("balanced", "none"),
+                        help="balanced = inverse frequency; none = match expert marginal")
+    parser.add_argument("--dither-scale", type=float, default=1.0,
+                        help="extra multiplier on NOOP/BACKWARD class weights")
+    parser.add_argument("--smooth", type=float, default=0.0,
+                        help="weight of the consecutive-action KL smoothness penalty")
+    parser.add_argument("--smooth-epochs", type=int, default=0)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.test:
@@ -786,6 +859,8 @@ def main() -> int:
         return 0
     if args.train_gmap:
         train_gmap(args.data, args.out, args.base, epochs=args.epochs,
+               class_weight=args.class_weight, dither_scale=args.dither_scale,
+               smooth=args.smooth, smooth_epochs=args.smooth_epochs,
                    lr=args.lr, device=args.device)
         return 0
     parser.error("pass --test, --collect, or --train")

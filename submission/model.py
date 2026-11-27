@@ -33,6 +33,13 @@ SPATIAL_MEM_GRID = 16
 TURN_RADIANS_PER_STEP = math.radians(14.0625)
 HIDDEN_CELL_UNITS = 136.0
 
+# Persistent global map built online from rays + ego velocity odometry.
+# Channels: 0 self trail, 1 wall, 2 door, 3 locked door, 4 enemy, 5 item.
+GMAP_CHANNELS = 6
+GMAP_SIZE = 96
+GMAP_CELL_UNITS = 96.0
+GMAP_POOL = 6
+
 VITALS_SCALE = np.array(
     [
         100.0, 100.0, 7.0, 50.0, 100.0, 50.0, 25.0, 100.0,
@@ -365,11 +372,15 @@ class DoomPolicy(nn.Module):
         use_depth: bool = False,
         hidden_dim: int = 256,
         num_actions: int = NUM_MACRO_ACTIONS,
+        gmap_channels: int = GMAP_CHANNELS,
+        gmap_pool: int = GMAP_POOL,
     ):
         super().__init__()
         self.use_depth = use_depth
         self.hidden_dim = hidden_dim
         self.num_actions = num_actions
+        self.gmap_channels = gmap_channels
+        self.gmap_pool = gmap_pool
 
         self.ray_encoder = RayEncoder(128)
         self.spatial_memory = SpatialMemoryEncoder(SPATIAL_MEM_CHANNELS, 96)
@@ -417,20 +428,26 @@ class DoomPolicy(nn.Module):
             nn.Linear(256, num_actions),
         )
         self.use_rgb = False
+        # A global-pooled map throws away *where* things are, which is exactly the
+        # information needed to return to a key or a locked door. Keep a coarse
+        # spatial layout (pool x pool cells) instead of a single average.
+        gmap_flat = 48 * gmap_pool * gmap_pool
         self.gmap_encoder = nn.Sequential(
-            nn.Conv2d(5, 16, 3, stride=2, padding=1),
+            nn.Conv2d(gmap_channels, 16, 3, stride=2, padding=1),
             nn.ReLU(),
             nn.Conv2d(16, 32, 3, stride=2, padding=1),
             nn.ReLU(),
-            nn.Conv2d(32, 32, 3, stride=2, padding=1),
+            nn.Conv2d(32, 48, 3, stride=2, padding=1),
             nn.ReLU(),
-            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(48, 48, 3, stride=2, padding=1),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(gmap_pool),
             nn.Flatten(),
-            nn.Linear(32, 64),
+            nn.Linear(gmap_flat, 128),
             nn.ReLU(),
         )
         self.gmap_head = nn.Sequential(
-            nn.Linear(hidden_dim + 64, 256),
+            nn.Linear(hidden_dim + 128, 256),
             nn.ReLU(),
             nn.Linear(256, num_actions),
         )
@@ -438,43 +455,73 @@ class DoomPolicy(nn.Module):
 
     def _update_gmap(
         self,
-        hidden: RecurrentState,
+        hidden: RecurrentState | None,
         obs: dict[str, torch.Tensor],
         prev_buttons: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance the persistent world-frame occupancy map by one decision.
+
+        Only the agent's own observations are used: 64 ego-centric range rays plus
+        the observed ego velocity (vitals 14/15) and the commanded turn. No absolute
+        pose, no map file.
+        """
         vit = obs["vitals"]
         batch = vit.shape[0]
         dev = vit.device
-        gmap = hidden.gmap
-        pose = hidden.pose
+        n = GMAP_SIZE
+        half = n / 2.0
+        gmap = getattr(hidden, "gmap", None) if hidden is not None else None
+        pose = getattr(hidden, "pose", None) if hidden is not None else None
         if gmap is None:
-            gmap = torch.zeros(batch, 5, 64, 64, device=dev)
+            gmap = torch.zeros(batch, self.gmap_channels, n, n, device=dev)
+        else:
+            gmap = gmap.clone()
         if pose is None:
             pose = torch.zeros(batch, 3, device=dev)
-        gmap = gmap.clone()
         prev = torch.zeros(batch, 9, device=dev) if prev_buttons is None else prev_buttons
-        vf = vit[:, 14] * 20.0
-        vr = vit[:, 15] * 20.0
-        heading = pose[:, 2] + (prev[:, 4] - prev[:, 5]) * 0.10
+
+        # vitals are normalised by VITALS_SCALE; 14/15 are ego forward/right velocity.
+        vf = vit[:, 14] * float(VITALS_SCALE[14])
+        vr = vit[:, 15] * float(VITALS_SCALE[15])
+        # Turn is commanded, not observed, so integrate the button edge with the
+        # same radians/decision the actuator actually produces.
+        heading = pose[:, 2] + (prev[:, 4] - prev[:, 5]) * TURN_RADIANS_PER_STEP
         x = pose[:, 0] + (vf * torch.cos(heading) - vr * torch.sin(heading)) * 4.0
         y = pose[:, 1] + (vf * torch.sin(heading) + vr * torch.cos(heading)) * 4.0
-        cx = (32.0 + x / 96.0).round().long().clamp(0, 63)
-        cy = (32.0 + y / 96.0).round().long().clamp(0, 63)
-        gmap[:, 0].reshape(batch, -1).scatter_(1, (cy * 64 + cx).unsqueeze(1), 1.0)
+
+        # Enemies move, so their marks fade; walls, doors, keys and the trail persist.
+        gmap[:, 4].mul_(0.85)
+
+        cx = (half + x / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        cy = (half + y / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        self_flat = (cy * n + cx).unsqueeze(1)
+        dst = gmap[:, 0].reshape(batch, -1)
+        dst.scatter_(1, self_flat, 1.0, reduce="add")
+        dst.clamp_(0.0, 1.0)
+
         rays = obs["rays"]
         dist = rays[:, 0, :]
         hit = rays[:, 1:, :].argmax(dim=1)
         idx = torch.arange(64, device=dev, dtype=torch.float32)
         ang = idx * (2.0 * math.pi / 64.0)
         ang = ang.unsqueeze(0) + heading.unsqueeze(1)
-        ex = x.unsqueeze(1) + torch.cos(ang) * dist * 1024.0
-        ey = y.unsqueeze(1) + torch.sin(ang) * dist * 1024.0
-        ecx = (32.0 + ex / 96.0).round().long().clamp(0, 63)
-        ecy = (32.0 + ey / 96.0).round().long().clamp(0, 63)
-        flat = ecy * 64 + ecx
-        for ch, cls in ((1, 1), (2, 2), (2, 3), (3, 4), (4, 5)):
-            mask = (hit == cls).to(gmap.dtype)
-            gmap[:, ch].reshape(batch, -1).scatter_(1, flat, mask)
+        reach = dist * 1024.0
+        ex = x.unsqueeze(1) + torch.cos(ang) * reach
+        ey = y.unsqueeze(1) + torch.sin(ang) * reach
+        inb = (
+            (ex >= -half * GMAP_CELL_UNITS) & (ex < half * GMAP_CELL_UNITS)
+            & (ey >= -half * GMAP_CELL_UNITS) & (ey < half * GMAP_CELL_UNITS)
+        )
+        ecx = (half + ex / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        ecy = (half + ey / GMAP_CELL_UNITS).round().long().clamp(0, n - 1)
+        flat = ecy * n + ecx
+        # one channel per semantic class so a locked door is not confused with a
+        # normal door (rays classes: 1 wall, 2 door, 3 locked door, 4 enemy, 5 item)
+        for ch, cls in ((1, 1), (2, 2), (3, 3), (4, 4), (5, 5)):
+            mask = ((hit == cls) & inb).to(gmap.dtype)
+            dst = gmap[:, ch].reshape(batch, -1)
+            dst.scatter_(1, flat, mask, reduce="add")
+            dst.clamp_(0.0, 1.0)
         return gmap, torch.stack([x, y, heading], dim=-1)
 
     def init_hidden(self, batch_size: int = 1, device: torch.device | str | None = None) -> RecurrentState:
@@ -617,6 +664,8 @@ def load_policy(
         use_depth=bool(cfg.get("use_depth", any(k.startswith("depth_encoder.") for k in state_dict))),
         hidden_dim=int(cfg.get("hidden_dim", 256)),
         num_actions=int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
+        gmap_channels=int(cfg.get("gmap_channels", GMAP_CHANNELS)),
+        gmap_pool=int(cfg.get("gmap_pool", GMAP_POOL)),
     ).to(device)
     if isinstance(blob, dict):
         policy.use_mlp_head = bool(blob.get("use_mlp_head", False))
