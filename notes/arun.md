@@ -531,3 +531,17 @@ Still zero exits on tiers 2-4, and worse than RGB3 everywhere (RGB3: 25% exit/44
 exits (2/72) do not transfer.
 
 FINAL: submission stays RGB3 (sha B8CD...6D06), temp 0.7, validate PASS.
+## Long PPO run (1M target) - in progress, probe results
+Restarted from ckpt_420352.pt with --total-steps 1000000 (so it actually advances),
+8 envs, high_explore, curriculum. Session reached step 508,416 (88k new steps),
+sps 106-119:
+  episodes 194, exits 2, deaths 58, mean_length 68, curriculum_exit_rate 0.0.
+Probe of the newest checkpoint (best.pt) on held-out:
+| tier | exit | cells | kills | damage |
+| exploration | 0/4 | 29 | 0.8 | 3 |
+| progression | 0/4 | 48 | 1.8 | 35 |
+| combat | 1/4 (25%) | 38 | 2.8 | 88 |
+Tiers 2-4 still zero. The trainer only wrote best.pt (no interval checkpoints
+matched ckpt_*.pt), so mid-run snapshots are limited; at 106 sps the remaining
+~490k steps to the 1M target need ~77 more minutes.
+FINAL SO FAR: submission stays RGB3 (sha B8CD...6D06), validate PASS.
