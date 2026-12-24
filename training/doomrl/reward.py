@@ -43,12 +43,12 @@ class RewardConfig:
     weapon_close_penalty: float = -0.2
     weapon_switch_reward: float = 0.1
     weapon_switch_cap: float = 0.3
-    wasted_shot_penalty: float = -0.05
+    wasted_shot_penalty: float = -0.02
     damage_taken_scale: float = -0.03
-    exploration_reward: float = 0.06
+    exploration_reward: float = 0.25
     exploration_cell_size: float = 96.0
-    exploration_cap: float = 5.0
-    step_penalty: float = -0.003
+    exploration_cap: float = 25.0
+    step_penalty: float = -0.001
     door_ceiling_delta: float = 16.0
     # Training-only potential shaping towards the next key / exit. The field is
     # built from the generated layout and is never part of the agent observation.
