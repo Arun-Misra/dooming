@@ -1,0 +1,35 @@
+# Project agent rules — @karpathy-guidelines
+
+Behavioural contract for anyone (human or AI) editing this repository.
+Skill: `@karpathy-guidelines`. Track spec: `docs/` + `../Yugaantar DevForge Tracks.md`.
+
+## 1. Think before coding
+- State assumptions explicitly; ask when the track contract is ambiguous.
+- If two interpretations are possible, present both instead of picking silently.
+- Push back on a more complex design when a simpler one meets the requirement.
+
+## 2. Simplicity first
+- Write the minimum code that satisfies the current phase. No speculative config,
+  abstractions or "future-proofing" flags.
+- If a file is 200 lines and could be 50, rewrite it.
+
+## 3. Surgical changes
+- Touch only what the task requires. Do not reformat or refactor adjacent code.
+- Match the existing style of `env/doom_env/` and `validate.py`.
+- Remove only the imports/variables your own change orphaned.
+- Mention pre-existing dead code; never delete it unasked.
+
+## 4. Goal-driven execution
+- Every task starts with a verifiable success check, then loops until it passes:
+  `uv run python validate.py` and `uv run pytest training/tests -q`.
+- Multi-step work states its plan as `step → verify` before writing code.
+
+## Project invariants (do not break)
+- The submission repo is built from the official template; never replace the
+  observation/action contract in `docs/CONTRACT.md`.
+- `submission/` must be self-contained: only `torch`, `numpy` and files inside it.
+  No imports from `training/`, `doom_env`, or anything outside the base image.
+- Agent decisions must come from trained parameters: no if/else rule trees,
+  no A*/Dijkstra, no `atan2` aimbots, no privileged state at inference.
+- Generated maps and checkpoints are build artifacts: never commit them.
+- All latencies must pass the limits in `env/doom_env/limits.py`.

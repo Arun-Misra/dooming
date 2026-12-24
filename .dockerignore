@@ -1,0 +1,17 @@
+# Keep the build context small: the image only needs docker/requirements.lock and env/.
+# Without this, Docker sends the virtualenv (several GB of CUDA wheels) and .git.
+.git
+.venv
+.github
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+training/maps
+training/runs
+training/data
+submission/weights
+notes
+*.pdf
+*.lmp
+_vizdoom.ini

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Can It Play DOOM? — Project Brief</title>
+<style>
+  @page { size: A4; margin: 12mm 11mm; }
+  * { box-sizing: border-box; }
+  body { font: 9.2pt/1.32 "Segoe UI", Arial, sans-serif; color: #1b1b1b; margin: 0; }
+  h1 { font-size: 17pt; margin: 0 0 1mm; letter-spacing: -0.2pt; }
+  .sub { color: #555; font-size: 9pt; margin-bottom: 3mm; }
+  .sub b { color: #111; }
+  h2 { font-size: 10.2pt; margin: 3.2mm 0 1.2mm; padding-bottom: 0.6mm; border-bottom: 0.6pt solid #bbb; }
+  p { margin: 0 0 1.6mm; text-align: justify; }
+  ul { margin: 0 0 1.6mm 4mm; padding: 0; }
+  li { margin-bottom: 0.8mm; }
+  .cols { column-count: 2; column-gap: 7mm; }
+  table { width: 100%; border-collapse: collapse; font-size: 8.3pt; margin: 1mm 0 2mm; }
+  th, td { border-bottom: 0.4pt solid #ddd; padding: 0.7mm 1mm; text-align: left; }
+  th { background: #f2f2f2; font-weight: 600; }
+  code { font: 8.4pt "Consolas", monospace; background: #f4f4f4; padding: 0 0.6mm; }
+  .note { background: #fff8e1; border-left: 2pt solid #e0a800; padding: 1.4mm 2mm; margin: 2mm 0; font-size: 8.6pt; }
+  .kv { font-size: 8.6pt; color: #333; }
+  .nowrap { white-space: nowrap; }
+</style>
+</head>
+<body>
+
+<h1>Can It Play DOOM?</h1>
+<div class="sub">
+  <b>Yugaantar 2026 · DevForge — Track 1</b> · Deep RL, spatial intelligence &amp; autonomous control ·
+  Team: Yash, Om, Krish, Arun · Official <code>devforge-doom-template</code>, contract 1.0.0-draft
+</div>
+
+<svg viewBox="0 0 760 118" width="100%" height="118" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Architecture">
+  <style>
+    .b { fill:#f7f9fc; stroke:#5b6b82; stroke-width:1; rx:3; }
+    .s { fill:#eef4fb; stroke:#7d90a8; stroke-width:1; }
+    .t { font: 8.5px "Segoe UI", Arial; fill:#1b1b1b; }
+    .m { font: 7.6px "Segoe UI", Arial; fill:#4a4a4a; }
+    .a { stroke:#5b6b82; stroke-width:1; fill:none; marker-end:url(#ar); }
+  </style>
+  <defs><marker id="ar" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#5b6b82"/></marker></defs>
+
+  <rect class="s" x="4" y="8" width="150" height="46"/>
+  <text class="t" x="10" y="24">64 rays + hit type</text>
+  <text class="t" x="10" y="38">visible entities (32)</text>
+  <text class="t" x="10" y="50">vitals (17) · depth</text>
+
+  <rect class="b" x="176" y="8" width="118" height="46"/>
+  <text class="t" x="182" y="24">Ray Conv1d</text><text class="m" x="182" y="36">dilations 1·2·4 → 128</text>
+  <text class="t" x="182" y="49">Entity attn → 96</text>
+
+  <rect class="b" x="176" y="62" width="118" height="46"/>
+  <text class="t" x="182" y="78">Ray splat 31×31</text>
+  <text class="t" x="182" y="91">ConvGRU 24×16×16</text>
+  <text class="m" x="182" y="103">spatial memory → 96</text>
+
+  <rect class="b" x="316" y="8" width="112" height="100"/>
+  <text class="t" x="322" y="24">Fusion</text>
+  <text class="m" x="322" y="37">Linear → LayerNorm</text>
+  <text class="t" x="322" y="54">GRU(256)</text>
+  <text class="m" x="322" y="67">state reset per map</text>
+  <text class="t" x="322" y="84">22 macro-actions</text>
+  <text class="m" x="322" y="97">→ MultiBinary(9)</text>
+
+  <rect class="b" x="450" y="8" width="128" height="46"/>
+  <text class="t" x="456" y="24">Vitals MLP → 64</text>
+  <text class="t" x="456" y="37">Depth CNN → 64 (opt.)</text>
+  <text class="m" x="456" y="50">fused into the 256-d state</text>
+
+  <rect class="s" x="450" y="62" width="128" height="46"/>
+  <text class="t" x="456" y="78">Reward shaping</text>
+  <text class="t" x="456" y="91">RND + dynamics curiosity</text>
+  <text class="m" x="456" y="103">training only (privileged)</text>
+
+  <rect class="s" x="600" y="8" width="156" height="100"/>
+  <text class="t" x="606" y="24">Curriculum</text>
+  <text class="m" x="606" y="37">warmup → combat →</text>
+  <text class="m" x="606" y="48">exploration → progression</text>
+  <text class="m" x="606" y="59">→ gauntlet</text>
+  <text class="t" x="606" y="76">25% replay mixing</text>
+  <text class="m" x="606" y="89">procedural PWADs per tier</text>
+  <text class="m" x="606" y="101">no ACS at evaluation</text>
+
+  <path class="a" d="M154 31 H174"/>
+  <path class="a" d="M294 31 H314"/>
+  <path class="a" d="M294 85 H314"/>
+  <path class="a" d="M428 56 H448"/>
+  <path class="a" d="M578 85 H598"/>
+</svg>
+
+<div class="cols">
+
+<h2>1. USP</h2>
+<p>
+Most Doom agents memorise a single scenario. Ours is built for <b>unseen layouts</b>: the policy sees only
+ego-centric sensor telemetry, carries an explicit <b>spatial memory</b>, and trains on an endless
+<b>procedurally generated</b> map distribution with keys, locked doors and exits — never on the evaluation maps.
+Three differentiators:
+</p>
+<ul>
+  <li><b>Ray-splat occupancy memory.</b> 64 rays become a 31×31 ego grid; a 24-channel ConvGRU integrates it
+      across time, so the agent remembers a locked door it walked past without ever knowing global coordinates.</li>
+  <li><b>Bespoke, compact policy.</b> 789,743 parameters, 3.19 MB checkpoint, 2.4 ms/decision on one CPU thread
+      (budget: 40 ms) — headroom for the full 2,100–4,200-tick gauntlets.</li>
+  <li><b>Own map factory.</b> A Python generator writes vanilla multi-sector PWADs (doors, keycards, locked
+      doors, exit switches) with no ACS and no engine mods, so training distribution and evaluation engine match.</li>
+</ul>
+
+<h2>2. Architecture</h2>
+<p>
+Everything is fused into a 256-d recurrent state; a categorical head emits one of <b>22 macro-actions</b>
+(non-contradictory button combinations) mapped to the contract's <code>MultiBinary(9)</code>.
+RGB is unused by the shipped policy; depth is an optional head.
+</p>
+<table>
+  <tr><th>Signal</th><th>Encoder</th><th>Width</th></tr>
+  <tr><td>64 rays + 6-way hit type</td><td>circular Conv1d (k=5, dilations)</td><td>128</td></tr>
+  <tr><td>Ego occupancy (31×31)</td><td>ConvGRU 24×16×16 → CNN</td><td>96</td></tr>
+  <tr><td>Visible entities (32×5 + type)</td><td>MLP + masked attention (CLS)</td><td>96</td></tr>
+  <tr><td>Vitals (17)</td><td>MLP</td><td>64</td></tr>
+  <tr><td>Depth (optional)</td><td>stride-2 CNN</td><td>64</td></tr>
+  <tr><td>Fusion</td><td>Linear → LayerNorm → GRU(256)</td><td>256</td></tr>
+</table>
+
+<h2>3. Spatial memory</h2>
+<p>
+Rays are splatted into an ego-centric polar-to-grid occupancy map with free/occupied and hit-type channels.
+A convolutional GRU updates this memory every decision; the hidden grid, not a coordinate map, is what
+persists across rooms. <code>reset()</code> zeroes both the grid and the 256-d GRU state, which is exactly
+what the scorer calls before every map. Because the representation never contains absolute position or
+heading, it transfers to unseen geometry by construction.
+</p>
+
+<h2>4. Training &amp; exploration</h2>
+<ul>
+  <li><b>Algorithm.</b> Custom recurrent PPO (no Stable-Baselines3): GAE, clipped objective, value clipping,
+      sequence rollouts, subprocess vector envs; checkpoints resumable.</li>
+  <li><b>Reward shaping</b> (training only, from privileged state): exit +10 (+health/time bonus), death −5,
+      key +3, locked door +2, door +0.75, kill +1.5, damage taken −0.02/pt, new 64-unit cell +0.15, step −0.005.</li>
+  <li><b>Intrinsic motivation.</b> RND plus a learned forward-dynamics model; prediction error is normalised
+      by a running mean/std and added to the extrinsic reward — this is what pushes the agent out of corners.</li>
+  <li><b>Curriculum.</b> Five stages — warmup → combat → exploration → progression → gauntlet — advanced by a
+      rolling success gate, with 25 % replay mixing from earlier stages to prevent forgetting.</li>
+  <li><b>Domain randomisation.</b> Map size, complexity, spawn, key/door placement, monster mix/ambush flags,
+      item budget and texture theme are sampled per map.</li>
+</ul>
+
+<h2>5. Evaluation &amp; ablations</h2>
+<p>
+The evaluation harness accepts any <code>reset()/act()</code> policy, generates a fixed per-tier suite,
+runs identical seeds per variant and aggregates by tier. Ablations are one CLI flag apart:
+<code>--variant random --variant full=agent:weights --variant nomem=agent:weights_nomem</code>.
+</p>
+<table>
+  <tr><th>Variant</th><th>Tier</th><th>Exit</th><th>Return</th><th>Steps</th><th>Cells</th></tr>
+  <tr><td>random</td><td>combat</td><td>0 %</td><td>−1.00</td><td>130</td><td>16</td></tr>
+  <tr><td>random</td><td>exploration</td><td>0 %</td><td>−0.90</td><td>458</td><td>38</td></tr>
+  <tr><td>init</td><td>combat</td><td>0 %</td><td>−1.00</td><td>184</td><td>16</td></tr>
+  <tr><td>init</td><td>progression</td><td>0 %</td><td>−1.00</td><td>164</td><td>14</td></tr>
+</table>
+
+<h2>6. Constraints &amp; compliance</h2>
+<ul>
+  <li>Observation/action contract untouched; no privileged state at inference; no rule trees, A*, or
+      <code>atan2</code> aimbots. Every action comes from trained parameters.</li>
+  <li><code>submission/</code> is self-contained: stdlib, <code>numpy</code>, <code>torch</code> and its own files only.</li>
+  <li>Weights via Git LFS (3.19 MB); repository well under 1 GB; no Dockerfile changes needed by the scorer.</li>
+  <li><code>validate.py</code> PASS: init 1.9–2.0 s, p50 2.4 ms, p99 4.4 ms, 1.0 s of the 21 s per-map budget.</li>
+</ul>
+
+<h2>7. Reproduce</h2>
+<p class="kv">
+<code>uv sync</code> · <code>uv run python -m training.export --checkpoint &lt;ckpt&gt;</code> ·
+<code>uv run python -m training.doomrl.evaluate --report training/reports/phase3.md</code> ·
+<code>uv run python validate.py</code> · <code>uv run python validate.py --docker</code>.
+Training maps are generated on demand (<code>training/mapgen</code>), never committed.
+</p>
+
+</div>
+
+<div class="note">
+<b>Status of these numbers.</b> The table above validates the measurement path with untrained weights; the
+agent, harness and validator are green. Final per-tier numbers and the ablation study are produced at the
+phase-4 freeze, when the PPO checkpoint replaces <code>submission/weights</code> with one export command —
+no agent code changes.
+</div>
+
+</body>
+</html>
